@@ -292,6 +292,10 @@ pub fn run(args: &[String]) -> i32 {
         ok &= real_providers(args);
     }
 
+    if args.iter().any(|a| a == "history") {
+        ok &= replay_history(args);
+    }
+
     if ok { 0 } else { 1 }
 }
 
@@ -509,4 +513,61 @@ fn gemini_lab(args: &[String]) {
             );
         }
     }
+}
+
+/// Reformata as últimas transcrições do histórico com o prompt e o acabamento atuais,
+/// para comparar com o que foi inserido. Uso: `--selftest history [n=20] [out=arquivo.txt]`.
+fn replay_history(args: &[String]) -> bool {
+    use crate::context::AppContext;
+    let s = Settings::load();
+    let n: i64 = args.iter().find_map(|a| a.strip_prefix("n=")).and_then(|v| v.parse().ok()).unwrap_or(20);
+    let out_path = args.iter().find_map(|a| a.strip_prefix("out=")).unwrap_or("replay.txt");
+    let conn = rusqlite::Connection::open_with_flags(
+        crate::settings::data_dir().join("history.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("histórico");
+    let mut stmt = conn
+        .prepare("SELECT id, app, title, raw_text, final_text FROM history WHERE mode = 'dictate' ORDER BY id DESC LIMIT ?1")
+        .unwrap();
+    let rows: Vec<(i64, String, String, String, String)> = stmt
+        .query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    let only: Vec<i64> = args
+        .iter()
+        .find_map(|a| a.strip_prefix("ids="))
+        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_default();
+    let mut report = String::new();
+    let mut ok = true;
+    for (id, app, title, raw, old) in rows.into_iter().rev().filter(|r| only.is_empty() || only.contains(&r.0)) {
+        let ctx = AppContext { app: app.clone(), title, ..Default::default() };
+        let style = s.style_for(&ctx.app, &ctx.title);
+        let t0 = std::time::Instant::now();
+        let sys = crate::prompts::dictation_system(&s, style);
+        let user = crate::prompts::dictation_user(&s, &ctx, &crate::textfix::tidy_raw(&raw));
+        let new = match crate::providers::complete(&s, &sys, &user) {
+            Ok(t) => crate::textfix::polish(&crate::prompts::clean_output(&t), &raw, &ctx, style, true),
+            Err(e) => {
+                ok = false;
+                format!("ERRO: {e:#}")
+            }
+        };
+        let line = format!(
+            "#{id} [{app} · {style:?} · {:.1}s]
+BRUTO: {raw}
+ANTES: {old}
+AGORA: {new}
+
+",
+            t0.elapsed().as_secs_f64()
+        );
+        println!("       #{id} ok em {:.1}s", t0.elapsed().as_secs_f64());
+        report.push_str(&line);
+    }
+    std::fs::write(out_path, report).expect("gravar relatório");
+    println!("       relatório em {out_path}");
+    ok
 }

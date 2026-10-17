@@ -21,6 +21,7 @@ use crate::overlay::{Overlay, Phase};
 use crate::prompts;
 use crate::providers::{self, AsrInput};
 use crate::settings::{AsrProvider, InsertMethod, LlmProvider, Settings, data_dir};
+use crate::textfix;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -372,10 +373,10 @@ pub fn process(settings: &Settings, wav: &[u8], ctx: &AppContext, mode: Mode) ->
             return Ok(None);
         }
         let text = match (mode, settings.llm_provider) {
-            (Mode::Dictate, LlmProvider::None) => raw.clone(),
+            (Mode::Dictate, LlmProvider::None) => textfix::tidy_raw(&raw),
             (Mode::Dictate, _) => {
                 let sys = prompts::dictation_system(settings, style);
-                let user = prompts::dictation_user(settings, ctx, &raw);
+                let user = prompts::dictation_user(settings, ctx, &textfix::tidy_raw(&raw));
                 match providers::complete(settings, &sys, &user) {
                     Ok(out) => prompts::clean_output(&out),
                     Err(e) => {
@@ -411,6 +412,9 @@ pub fn process(settings: &Settings, wav: &[u8], ctx: &AppContext, mode: Mode) ->
     if text.trim().is_empty() {
         return Ok(None);
     }
+    // No modo de 1 passo do Gemini não há transcrição separada para saber o que foi ditado.
+    let spoken = if single_pass { "" } else { raw.as_str() };
+    text = textfix::polish(&text, spoken, ctx, style, mode == Mode::Dictate);
     text = apply_snippets(&text, settings);
     if mode == Mode::Dictate && ctx.selected.is_empty() {
         text = fix_leading_space(&ctx.before, &text);
@@ -487,6 +491,11 @@ fn retry_last(shared: &Shared, last_audio: &Arc<Mutex<Option<LastAudio>>>, done_
 
 /// Expande atalhos de texto (case-insensitive).
 pub fn apply_snippets(text: &str, settings: &Settings) -> String {
+    // Se o ditado inteiro era só o gatilho, entrega a expansão sem a pontuação/maiúscula acrescentadas.
+    let bare = text.trim().trim_end_matches(['.', '!', '?']).trim();
+    if let Some(sn) = settings.snippets.iter().find(|sn| !sn.trigger.trim().is_empty() && sn.trigger.trim().to_lowercase() == bare.to_lowercase()) {
+        return sn.expansion.clone();
+    }
     let mut out = text.to_string();
     for sn in &settings.snippets {
         let trig = sn.trigger.trim();
@@ -517,7 +526,6 @@ pub fn apply_snippets(text: &str, settings: &Settings) -> String {
         result.push_str(&out[i..]);
         out = result;
     }
-    // Se o ditado inteiro era só o gatilho, remove a pontuação final que o modelo possa ter colocado.
     out
 }
 
@@ -543,6 +551,7 @@ mod tests {
         s.snippets = vec![Snippet { trigger: "meu email".into(), expansion: "a@b.com".into() }];
         assert_eq!(apply_snippets("Envie para Meu Email.", &s), "Envie para a@b.com.");
         assert_eq!(apply_snippets("meu emails", &s), "meu emails");
+        assert_eq!(apply_snippets("Meu email.", &s), "a@b.com");
     }
 
     #[test]

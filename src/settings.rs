@@ -264,9 +264,9 @@ impl Default for Settings {
         use crate::hotkey::vk;
         let rules = [
             ("slack", Style::Casual),
-            ("discord", Style::VeryCasual),
-            ("whatsapp", Style::VeryCasual),
-            ("telegram", Style::VeryCasual),
+            ("discord", Style::Casual),
+            ("whatsapp", Style::Casual),
+            ("telegram", Style::Casual),
             ("teams", Style::Casual),
             ("outlook", Style::Formal),
             ("thunderbird", Style::Formal),
@@ -440,11 +440,20 @@ impl Settings {
     pub fn style_for(&self, app: &str, title: &str) -> Style {
         let app = app.to_lowercase();
         let title = title.to_lowercase();
+        // No executável vale o prefixo ("idea" → idea64); no título, só a palavra inteira,
+        // para "code" não pegar "barcode" nem "Unicode".
+        let in_title = |p: &str| {
+            title.match_indices(p).any(|(i, _)| {
+                let before = title[..i].chars().next_back();
+                let after = title[i + p.len()..].chars().next();
+                !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+            })
+        };
         self.style_rules
             .iter()
             .find(|r| {
                 let p = r.pattern.trim().to_lowercase();
-                !p.is_empty() && (app.contains(&p) || title.contains(&p))
+                !p.is_empty() && (app.starts_with(&p) || in_title(&p))
             })
             .map(|r| r.style)
             .unwrap_or(self.default_style)

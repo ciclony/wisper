@@ -295,6 +295,10 @@ fn openai_chat(settings: &Settings, system: &str, user: &str) -> anyhow::Result<
             { "role": "user", "content": user }
         ]
     });
+    // Limpeza de texto não precisa de criatividade; modelos locais variam muito com a temperatura padrão.
+    if matches!(settings.llm_provider, LlmProvider::Local | LlmProvider::Ollama) {
+        body["temperature"] = json!(0.2);
+    }
     if settings.llm_provider == LlmProvider::OpenAI && (model.starts_with("gpt-5") || model.starts_with('o')) {
         body["reasoning_effort"] = json!("low");
     }

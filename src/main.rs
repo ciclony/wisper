@@ -17,6 +17,7 @@ mod prompts;
 mod providers;
 mod selftest;
 mod settings;
+mod textfix;
 mod ui;
 
 use std::io::Write as _;

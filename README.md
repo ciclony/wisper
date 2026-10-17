@@ -110,6 +110,7 @@ providers.rs   OpenAI/Groq/compatíveis (multipart + chat), Gemini (multimodal),
 local.rs       IA local: catálogo, downloads com progresso, whisper-server/llama-server num Job Object
 chatgpt.rs     Sign in with ChatGPT: registro dinâmico, PKCE, callback local, refresh, API Responses (SSE)
 prompts.rs     prompts próprios de limpeza de ditado e de modo comando
+textfix.rs     limpeza antes do modelo (sons esticados, "hum") e acabamento depois (maiúsculas, ponto final, sem ";")
 insert.rs      snapshot do clipboard (todos os formatos HGLOBAL) → Ctrl+V via SendInput → restauração
 overlay.rs     barra flutuante: janela em camadas, WS_EX_NOACTIVATE, renderizada por SDF (gfx.rs)
 history.rs     SQLite (rusqlite, bundled)
@@ -134,12 +135,13 @@ selftest.rs    autotestes de desenvolvimento
 ## Testes
 
 ```powershell
-cargo test                                            # unidades: atalhos (validação/captura), snippets, espaçamento
+cargo test                                            # unidades: atalhos (validação/captura), snippets, espaçamento, acabamento do texto
 .\target\debug\wisper.exe --selftest keys mic overlay
 .\target\debug\wisper.exe --selftest local            # sobe whisper-server + llama-server na GPU
 .\target\debug\wisper.exe --selftest real asr=Local llm=Local tools\audio\ditado.wav tools\audio\lista.wav tools\audio\comando.wav
 .\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados
 .\target\debug\wisper.exe --selftest chatgpt-flow     # callback OAuth simulado (use WISPER_NO_BROWSER=1)
+.\target\debug\wisper.exe --selftest history n=20 out=replay.txt   # refaz a formatação das últimas transcrições reais
 .\target\debug\wisper.exe --selftest autostart mic-each hook
 ```
 
