@@ -169,7 +169,7 @@ cargo test screenshots -- --ignored                  # renderiza Configurações
 .\target\debug\wisper.exe --selftest real asr=Local llm=Local tools\audio\ditado.wav tools\audio\lista.wav tools\audio\comando.wav
 .\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados (fala simulada em tempo real; "nostream" e "wav" desligam streaming e Opus)
 .\target\debug\wisper.exe --selftest realtime-mock    # cliente do OpenAI Realtime contra um servidor simulado
-$env:WISPER_WS_TRACE=1; .	arget\debug\wisper.exe --selftest real asr=OpenAI toolsudio\ditado.wav  # mostra os tipos de evento do WebSocket (só build de debug)
+$env:WISPER_WS_TRACE=1; .\target\debug\wisper.exe --selftest real asr=OpenAI tools\audio\ditado.wav  # mostra os tipos de evento do WebSocket (só build de debug)
 .\target\debug\wisper.exe --selftest opus tools\audio\ditado.wav  # tamanho e tempo da compressão
 .\target\debug\wisper.exe --selftest live-lab model=gemini-3.5-transcribe-live tools\audio\ditado.wav  # mensagens cruas do Gemini Live
 .\target\debug\wisper.exe --selftest chatgpt-flow     # callback OAuth simulado (use WISPER_NO_BROWSER=1)
