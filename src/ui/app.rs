@@ -1767,3 +1767,50 @@ fn fmt_num(n: i64) -> String {
 fn fmt_minutes(m: f64) -> String {
     if m >= 60.0 { format!("{:.1} h", m / 60.0) } else { format!("{:.0} min", m) }
 }
+
+#[cfg(test)]
+mod screenshots {
+    use super::*;
+    use parking_lot::RwLock;
+
+    /// Renderiza a página fora da tela (sem abrir janela nem mexer em teclado e mouse)
+    /// com as configurações do usuário, sem salvá-las. Gera PNGs em `target/screenshots`.
+    /// Rodar com `cargo test screenshots -- --ignored`.
+    fn render(page: Page, theme: ThemeChoice, height: f32, file: &str) {
+        let mut settings = Settings::load();
+        settings.theme = theme;
+        let settings = Arc::new(RwLock::new(settings));
+        crate::settings::set_global(settings.clone());
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
+        let (_tray_tx, tray_rx) = crossbeam_channel::unbounded();
+        let mut harness = egui_kittest::Harness::builder().with_size([1080.0, height]).with_accessibility_check(false)
+            // O harness força um tema próprio; usa o mesmo que o app aplicaria.
+            .with_theme(if theme == ThemeChoice::Light { egui::Theme::Light } else { egui::Theme::Dark })
+            .wgpu().build_eframe(|cc| {
+            let audio = audio::AudioService::start();
+            let shared = Shared {
+                settings,
+                history: crate::history::History::open().unwrap(),
+                overlay: crate::overlay::Overlay::start(audio.level.clone(), true),
+                audio,
+                status: Default::default(),
+                repaint: cc.egui_ctx.clone(),
+            };
+            let mut app = WisperApp::new(cc, shared, cmd_tx, tray_rx, None, false);
+            app.page = page;
+            app
+        });
+        harness.run_steps(6);
+        let img = harness.render().expect("render");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        img.save(dir.join(file)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "gera capturas de tela"]
+    fn settings_page() {
+        render(Page::Settings, ThemeChoice::Light, 2400.0, "configuracoes-claro.png");
+        render(Page::Settings, ThemeChoice::Dark, 2400.0, "configuracoes-escuro.png");
+    }
+}

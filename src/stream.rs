@@ -322,7 +322,13 @@ fn ws_worker(mut proto: impl Protocol, rx: Receiver<Input>) -> anyhow::Result<St
 
 fn handle(proto: &mut impl Protocol, raw: &[u8], ending: bool) -> anyhow::Result<Option<String>> {
     match serde_json::from_slice::<Value>(raw) {
-        Ok(v) => proto.on_message(&v, ending),
+        Ok(v) => {
+            if cfg!(debug_assertions) && std::env::var_os("WISPER_WS_TRACE").is_some() {
+                let code = v.pointer("/error/code").or(v.pointer("/error/type")).and_then(Value::as_str).unwrap_or("");
+                log::info!("{} ← {} {code}", proto.name(), v["type"].as_str().unwrap_or("?"));
+            }
+            proto.on_message(&v, ending)
+        }
         Err(_) => Ok(None),
     }
 }
