@@ -1,4 +1,4 @@
-param([string]$Title = "Wisper", [string]$Out, [int]$ClickX = -1, [int]$ClickY = -1)
+param([string]$Title = "Wisper", [string]$Out, [int]$ClickX = -1, [int]$ClickY = -1, [int]$Wheel = 0)
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -18,6 +18,11 @@ if ($h -eq [IntPtr]::Zero) { Write-Output "window not found"; exit 1 }
 Start-Sleep -Milliseconds 300
 $r = New-Object W+RECT
 [W]::DwmGetWindowAttribute($h, 9, [ref]$r, 16) | Out-Null
+if ($Wheel -ne 0) {
+  [W]::SetCursorPos($r.L + 660, $r.T + 400) | Out-Null
+  [W]::mouse_event(0x0800, 0, 0, $Wheel, 0)
+  Start-Sleep -Milliseconds 500
+}
 if ($ClickX -ge 0) {
   [W]::SetCursorPos($r.L + $ClickX, $r.T + $ClickY) | Out-Null
   [W]::mouse_event(2,0,0,0,0); [W]::mouse_event(4,0,0,0,0)

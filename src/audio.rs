@@ -106,7 +106,9 @@ impl AudioService {
             Ok(r) => r,
             Err(_) => {
                 self.restart();
-                Err(anyhow!("o microfone não respondeu — tente novamente ou escolha outro dispositivo"))
+                Err(anyhow!(
+                    "o serviço de áudio do Windows não respondeu ao abrir o microfone. Isso costuma ser travamento do                      driver (ex.: headsets sem fio). Desconecte/reconecte o microfone ou reinicie o serviço \"Áudio do Windows\"                      (ou o computador)."
+                ))
             }
         }
     }
@@ -147,19 +149,28 @@ fn find_device(name: Option<&str>) -> Option<cpal::Device> {
 }
 
 fn audio_thread(rx: Receiver<Cmd>, level: Level) {
-    let mut stream: Option<cpal::Stream> = None;
+    // Mantém o stream vivo enquanto grava (o drop encerra a captura).
+    let mut _stream: Option<cpal::Stream> = None;
+    let mut recording = false;
     let buffer = Arc::new(Mutex::new(Buffer { samples: Vec::new(), rate: TARGET_RATE }));
 
     for cmd in rx {
         match cmd {
             Cmd::Start(device, reply) => {
-                stream = None;
+                _stream = None;
+                recording = false;
                 buffer.lock().samples.clear();
                 level.set(0.0);
-                let result = open_stream(device.as_deref(), buffer.clone(), level.clone());
-                match result {
+                // Testes automatizados (debug): com áudio injetado, não abre o dispositivo real.
+                if cfg!(debug_assertions) && std::env::var_os("WISPER_TEST_AUDIO").is_some() {
+                    recording = true;
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
+                match open_stream(device.as_deref(), buffer.clone(), level.clone()) {
                     Ok(s) => {
-                        stream = Some(s);
+                        _stream = Some(s);
+                        recording = true;
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -168,7 +179,8 @@ fn audio_thread(rx: Receiver<Cmd>, level: Level) {
                 }
             }
             Cmd::Stop(reply) => {
-                let had_stream = stream.take().is_some(); // drop = para a captura
+                _stream = None; // drop = para a captura
+                let had_stream = std::mem::take(&mut recording);
                 level.set(0.0);
                 if !had_stream {
                     let _ = reply.send(None);
@@ -180,10 +192,16 @@ fn audio_thread(rx: Receiver<Cmd>, level: Level) {
                 };
                 let mut resampled = resample(&samples, rate, TARGET_RATE);
                 // Testes automatizados (somente em debug): substitui o áudio por um tom audível.
-                if cfg!(debug_assertions) && std::env::var_os("WISPER_TEST_TONE").is_some() {
-                    resampled = (0..resampled.len().max(16_000))
-                        .map(|i| 0.2 * (i as f32 * 440.0 * std::f32::consts::TAU / TARGET_RATE as f32).sin())
-                        .collect();
+                if cfg!(debug_assertions) {
+                    if let Some(path) = std::env::var_os("WISPER_TEST_AUDIO") {
+                        if let Ok(samples) = read_wav_16k(std::path::Path::new(&path)) {
+                            resampled = samples;
+                        }
+                    } else if std::env::var_os("WISPER_TEST_TONE").is_some() {
+                        resampled = (0..resampled.len().max(16_000))
+                            .map(|i| 0.2 * (i as f32 * 440.0 * std::f32::consts::TAU / TARGET_RATE as f32).sin())
+                            .collect();
+                    }
                 }
                 let duration_ms = (resampled.len() as i64 * 1000) / TARGET_RATE as i64;
                 let peak = resampled.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -283,4 +301,20 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+/// Lê um WAV PCM16 mono/estéreo e devolve amostras mono em 16 kHz.
+pub fn read_wav_16k(path: &std::path::Path) -> anyhow::Result<Vec<f32>> {
+    let mut r = hound::WavReader::open(path)?;
+    let spec = r.spec();
+    let ch = spec.channels.max(1) as usize;
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Int => {
+            let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
+            r.samples::<i32>().filter_map(Result::ok).map(|v| v as f32 / max).collect()
+        }
+        hound::SampleFormat::Float => r.samples::<f32>().filter_map(Result::ok).collect(),
+    };
+    let mono: Vec<f32> = raw.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
+    Ok(resample(&mono, spec.sample_rate, TARGET_RATE))
 }

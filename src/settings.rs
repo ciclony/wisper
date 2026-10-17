@@ -18,6 +18,7 @@ pub enum ThemeChoice {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AsrProvider {
+    Local,
     OpenAI,
     Groq,
     Gemini,
@@ -25,19 +26,21 @@ pub enum AsrProvider {
 }
 
 impl AsrProvider {
-    pub const ALL: [AsrProvider; 4] = [Self::OpenAI, Self::Groq, Self::Gemini, Self::Custom];
+    pub const ALL: [AsrProvider; 5] = [Self::Local, Self::Gemini, Self::OpenAI, Self::Groq, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Local => "Whisper local (offline, grátis)",
             Self::OpenAI => "OpenAI",
             Self::Groq => "Groq (Whisper)",
             Self::Gemini => "Google Gemini",
-            Self::Custom => "Servidor compatível (local/Whisper)",
+            Self::Custom => "Servidor compatível (OpenAI API)",
         }
     }
 
     pub fn key_id(self) -> &'static str {
         match self {
+            Self::Local => "",
             Self::OpenAI => "openai",
             Self::Groq => "groq",
             Self::Gemini => "gemini",
@@ -47,18 +50,20 @@ impl AsrProvider {
 
     pub fn default_model(self) -> &'static str {
         match self {
+            Self::Local => "",
             Self::OpenAI => "gpt-4o-transcribe",
             Self::Groq => "whisper-large-v3-turbo",
-            Self::Gemini => "gemini-flash-latest",
+            Self::Gemini => "gemini-flash-lite-latest",
             Self::Custom => "whisper-1",
         }
     }
 
     pub fn suggested_models(self) -> &'static [&'static str] {
         match self {
+            Self::Local => &[],
             Self::OpenAI => &["gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"],
             Self::Groq => &["whisper-large-v3-turbo", "whisper-large-v3"],
-            Self::Gemini => &["gemini-flash-latest", "gemini-3.5-transcribe", "gemini-flash-lite-latest"],
+            Self::Gemini => &["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash"],
             Self::Custom => &["whisper-1", "Systran/faster-whisper-large-v3"],
         }
     }
@@ -67,6 +72,8 @@ impl AsrProvider {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LlmProvider {
     None,
+    Local,
+    ChatGpt,
     Anthropic,
     OpenAI,
     Gemini,
@@ -76,7 +83,9 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    pub const ALL: [LlmProvider; 7] = [
+    pub const ALL: [LlmProvider; 9] = [
+        Self::Local,
+        Self::ChatGpt,
         Self::Anthropic,
         Self::OpenAI,
         Self::Gemini,
@@ -89,6 +98,8 @@ impl LlmProvider {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "Nenhum (texto bruto)",
+            Self::Local => "llama.cpp local (offline, grátis)",
+            Self::ChatGpt => "ChatGPT (sua assinatura)",
             Self::Anthropic => "Anthropic Claude",
             Self::OpenAI => "OpenAI",
             Self::Gemini => "Google Gemini",
@@ -101,6 +112,8 @@ impl LlmProvider {
     pub fn key_id(self) -> &'static str {
         match self {
             Self::None => "",
+            Self::Local => "",
+            Self::ChatGpt => "",
             Self::Anthropic => "anthropic",
             Self::OpenAI => "openai",
             Self::Gemini => "gemini",
@@ -113,9 +126,11 @@ impl LlmProvider {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::None => "",
+            Self::Local => "",
+            Self::ChatGpt => "",
             Self::Anthropic => "claude-opus-5-5",
             Self::OpenAI => "gpt-5-mini",
-            Self::Gemini => "gemini-flash-latest",
+            Self::Gemini => "gemini-flash-lite-latest",
             Self::Groq => "llama-3.3-70b-versatile",
             Self::Ollama => "llama3.2",
             Self::Custom => "",
@@ -124,10 +139,10 @@ impl LlmProvider {
 
     pub fn suggested_models(self) -> &'static [&'static str] {
         match self {
-            Self::None => &[],
+            Self::None | Self::Local | Self::ChatGpt => &[],
             Self::Anthropic => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
             Self::OpenAI => &["gpt-5-mini", "gpt-5", "gpt-4.1-mini"],
-            Self::Gemini => &["gemini-flash-latest", "gemini-pro-latest", "gemini-flash-lite-latest"],
+            Self::Gemini => &["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-pro-latest"],
             Self::Groq => &["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
             Self::Ollama => &["llama3.2", "qwen2.5", "gemma3"],
             Self::Custom => &[],
@@ -227,6 +242,21 @@ pub struct Settings {
 
     /// Chaves de API cifradas (DPAPI + base64), por provedor.
     pub secrets: BTreeMap<String, String>,
+
+    /// IA local: modelos escolhidos (ids do catálogo em local.rs; vazio = recomendado).
+    pub local_whisper_model: String,
+    pub local_llm_model: String,
+    /// Forçar o Whisper local no processador, mesmo com GPU NVIDIA.
+    pub whisper_force_cpu: bool,
+    /// Carregar os modelos locais ao abrir o app (primeiro ditado sem espera).
+    pub preload_local: bool,
+
+    /// Identificador opaco desta máquina para o "Sign in with ChatGPT" (urn:uuid:...).
+    pub chatgpt_host_id: String,
+    /// Modelo do ChatGPT escolhido (slug da lista da conta).
+    pub chatgpt_model: String,
+    /// client_id emitido no primeiro login (reutilizado nos próximos).
+    pub chatgpt_client_id: String,
 }
 
 impl Default for Settings {
@@ -276,8 +306,26 @@ impl Default for Settings {
                 .collect(),
             default_style: Style::Default,
             secrets: BTreeMap::new(),
+            local_whisper_model: String::new(),
+            local_llm_model: String::new(),
+            whisper_force_cpu: false,
+            preload_local: true,
+            chatgpt_host_id: String::new(),
+            chatgpt_model: String::new(),
+            chatgpt_client_id: String::new(),
         }
     }
+}
+
+static GLOBAL: std::sync::OnceLock<std::sync::Arc<parking_lot::RwLock<Settings>>> = std::sync::OnceLock::new();
+
+/// Configurações compartilhadas do app (registradas em `main`).
+pub fn global() -> &'static std::sync::Arc<parking_lot::RwLock<Settings>> {
+    GLOBAL.get_or_init(|| std::sync::Arc::new(parking_lot::RwLock::new(Settings::load())))
+}
+
+pub fn set_global(s: std::sync::Arc<parking_lot::RwLock<Settings>>) {
+    let _ = GLOBAL.set(s);
 }
 
 pub fn data_dir() -> PathBuf {
@@ -316,10 +364,18 @@ impl Settings {
     }
 
     pub fn asr_model(&self) -> String {
+        if self.asr_provider == AsrProvider::Local {
+            return self.local_whisper().file.to_string();
+        }
         self.model_for(&format!("asr:{}", self.asr_provider.key_id()), self.asr_provider.default_model())
     }
 
     pub fn llm_model(&self) -> String {
+        match self.llm_provider {
+            LlmProvider::Local => return self.local_llm().file.to_string(),
+            LlmProvider::ChatGpt => return self.chatgpt_model.clone(),
+            _ => {}
+        }
         self.model_for(&format!("llm:{:?}", self.llm_provider), self.llm_provider.default_model())
     }
 
@@ -337,6 +393,24 @@ impl Settings {
 
     pub fn set_llm_model(&mut self, model: String) {
         self.models.insert(format!("llm:{:?}", self.llm_provider), model);
+    }
+
+    pub fn local_whisper(&self) -> &'static crate::local::ModelInfo {
+        let id = if self.local_whisper_model.is_empty() {
+            crate::local::manager().hardware.recommended_whisper()
+        } else {
+            &self.local_whisper_model
+        };
+        crate::local::whisper_model(id)
+    }
+
+    pub fn local_llm(&self) -> &'static crate::local::ModelInfo {
+        let id = if self.local_llm_model.is_empty() {
+            crate::local::manager().hardware.recommended_llm()
+        } else {
+            &self.local_llm_model
+        };
+        crate::local::llm_model(id)
     }
 
     pub fn secret(&self, id: &str) -> Option<String> {

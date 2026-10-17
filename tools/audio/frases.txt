@@ -1,0 +1,4 @@
+ditado|Olá pessoal, hum, então, tipo, vamos marcar a reunião de planejamento para amanhã, não, quer dizer, para sexta-feira às três da tarde. Por favor confirmem até quarta.
+lista|Preciso comprar três coisas: primeiro, café; segundo, pão integral; terceiro, leite sem lactose.
+comando|deixe esse texto mais formal
+escreva|escreva um e-mail curto pedindo dois dias de folga na próxima semana

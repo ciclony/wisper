@@ -3,6 +3,7 @@
 
 mod audio;
 mod autostart;
+mod chatgpt;
 mod context;
 mod engine;
 mod gfx;
@@ -10,6 +11,7 @@ mod history;
 mod hotkey;
 mod insert;
 mod keys;
+mod local;
 mod overlay;
 mod prompts;
 mod providers;
@@ -94,7 +96,7 @@ fn main() -> eframe::Result<()> {
     let audio = audio::AudioService::start();
     let overlay = overlay::Overlay::start(audio.level.clone(), true);
     let (hk_tx, hk_rx) = unbounded();
-    hotkey::start(hk_tx, settings.hotkey_dictate.clone(), settings.hotkey_command.clone());
+    let hotkeys = (settings.hotkey_dictate.clone(), settings.hotkey_command.clone());
     if settings.autostart {
         autostart::set(true); // mantém o caminho do executável atualizado
     }
@@ -111,6 +113,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let settings = Arc::new(RwLock::new(settings));
+    settings::set_global(settings.clone());
     eframe::run_native(
         "Wisper",
         options,
@@ -128,6 +131,11 @@ fn main() -> eframe::Result<()> {
                 repaint: ctx.clone(),
             };
             engine::spawn(shared.clone(), hk_rx, cmd_rx);
+            // O hook é instalado só depois da janela existir: hooks de teclado formam uma
+            // corrente (o mais recente é chamado primeiro) e o winit instala o seu próprio,
+            // que não repassa as teclas quando a nossa janela está em foco.
+            unregister_raw_keyboard();
+            hotkey::start(hk_tx, hotkeys.0, hotkeys.1);
 
             // Ícone na bandeja do sistema.
             let menu = Menu::new();
@@ -170,9 +178,26 @@ fn main() -> eframe::Result<()> {
                 }
             }));
 
+            // Modelos locais em uso já sobem para a GPU ao abrir o app.
+            ui::app::preload_local(shared.settings.read().clone(), ctx.clone(), false);
+
             Ok(Box::new(WisperApp::new(cc, shared, cmd_tx, tray_rx, tray, start_minimized)))
         }),
     )
 }
 
 use settings::Settings;
+
+/// O winit registra o teclado em "raw input" para a janela. Com esse registro ativo, o
+/// Windows deixa de chamar o nosso hook WH_KEYBOARD_LL enquanto a janela do Wisper está
+/// em foco (o atalho e o botão "Alterar atalho" paravam de funcionar). O egui não usa
+/// eventos raw do teclado, então removemos o registro.
+fn unregister_raw_keyboard() {
+    use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+    let dev = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_REMOVE, hwndTarget: Default::default() };
+    unsafe {
+        if let Err(e) = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
+            log::warn!("não foi possível remover o raw input do teclado: {e}");
+        }
+    }
+}

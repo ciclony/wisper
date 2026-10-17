@@ -1,0 +1,746 @@
+//! IA local e offline: Whisper (whisper.cpp) para voz → texto e Gemma (llama.cpp) para a
+//! formatação. Nada de assinatura ou chave de API.
+//!
+//! O Wisper baixa os binários oficiais da ggml-org e os modelos do Hugging Face para
+//! `%LOCALAPPDATA%\Wisper\local`, sobe `whisper-server` / `llama-server` como processos
+//! filhos (sem janela, presos a um Job Object que os encerra junto com o app) e conversa
+//! com eles por HTTP em 127.0.0.1. O modelo fica carregado na GPU entre um ditado e outro.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, anyhow, bail};
+use parking_lot::Mutex;
+use serde_json::json;
+
+// ---------------------------------------------------------------- catálogo
+
+const WHISPER_RELEASE: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454";
+const LLAMA_RELEASE: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b11711";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Engine {
+    WhisperCuda,
+    WhisperCpu,
+    LlamaVulkan,
+}
+
+impl Engine {
+    fn dir_name(self) -> &'static str {
+        match self {
+            Engine::WhisperCuda => "whisper-cuda",
+            Engine::WhisperCpu => "whisper-cpu",
+            Engine::LlamaVulkan => "llama-vulkan",
+        }
+    }
+    fn url(self) -> String {
+        match self {
+            Engine::WhisperCuda => format!("{WHISPER_RELEASE}/whisper-bin-win-cuda-12.4.0-x64.zip"),
+            Engine::WhisperCpu => format!("{WHISPER_RELEASE}/whisper-bin-x64.zip"),
+            Engine::LlamaVulkan => format!("{LLAMA_RELEASE}/llama-b11711-bin-win-vulkan-x64.zip"),
+        }
+    }
+    fn exe(self) -> &'static str {
+        match self {
+            Engine::WhisperCuda | Engine::WhisperCpu => "whisper-server.exe",
+            Engine::LlamaVulkan => "llama-server.exe",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::WhisperCuda => "motor whisper.cpp (CUDA, ~650 MB)",
+            Engine::WhisperCpu => "motor whisper.cpp (CPU, ~9 MB)",
+            Engine::LlamaVulkan => "motor llama.cpp (Vulkan, ~30 MB)",
+        }
+    }
+    fn download_id(self) -> String {
+        format!("engine:{}", self.dir_name())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ModelInfo {
+    pub id: &'static str,
+    pub file: &'static str,
+    pub url: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub size_mb: u64,
+    /// Para LLMs: usar raciocínio curto (modelos pequenos acertam mais as autocorreções).
+    pub reasoning: bool,
+}
+
+pub const WHISPER_MODELS: [ModelInfo; 4] = [
+    ModelInfo {
+        id: "base",
+        file: "ggml-base-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q8_0.bin",
+        label: "Whisper Base",
+        description: "Leve e rápido, mesmo sem GPU. Erra mais nomes e palavras difíceis.",
+        size_mb: 78,
+        reasoning: false,
+    },
+    ModelInfo {
+        id: "small",
+        file: "ggml-small-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin",
+        label: "Whisper Small",
+        description: "Bom equilíbrio para computadores sem placa de vídeo dedicada.",
+        size_mb: 252,
+        reasoning: false,
+    },
+    ModelInfo {
+        id: "turbo",
+        file: "ggml-large-v3-turbo-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        label: "Whisper Large v3 Turbo",
+        description: "Alta precisão em português; instantâneo em GPU (≈0,2 s para 15 s de fala).",
+        size_mb: 547,
+        reasoning: false,
+    },
+    ModelInfo {
+        id: "large",
+        file: "ggml-large-v3-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+        label: "Whisper Large v3",
+        description: "Precisão máxima, um pouco mais lento que o Turbo.",
+        size_mb: 1031,
+        reasoning: false,
+    },
+];
+
+pub const LLM_MODELS: [ModelInfo; 3] = [
+    ModelInfo {
+        id: "gemma-4-e2b",
+        file: "gemma-4-E2B-it-Q4_0.gguf",
+        url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
+        label: "Gemma 4 E2B",
+        description: "Pequeno, para máquinas modestas. Formatação básica.",
+        size_mb: 2710,
+        reasoning: true,
+    },
+    ModelInfo {
+        id: "gemma-4-e4b",
+        file: "gemma-4-E4B-it-Q4_0.gguf",
+        url: "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf",
+        label: "Gemma 4 E4B",
+        description: "Boa formatação com raciocínio curto (≈2 s). Para GPUs com 6–11 GB.",
+        size_mb: 4378,
+        reasoning: true,
+    },
+    ModelInfo {
+        id: "gemma-4-12b",
+        file: "gemma-4-12B-it-Q4_0.gguf",
+        url: "https://huggingface.co/ggml-org/gemma-4-12B-it-GGUF/resolve/main/gemma-4-12B-it-Q4_0.gguf",
+        label: "Gemma 4 12B",
+        description: "Melhor qualidade e ainda rápido (≈0,6 s) em GPUs com 12 GB ou mais.",
+        size_mb: 6885,
+        reasoning: false,
+    },
+];
+
+pub fn whisper_model(id: &str) -> &'static ModelInfo {
+    WHISPER_MODELS.iter().find(|m| m.id == id).unwrap_or(&WHISPER_MODELS[2])
+}
+
+pub fn llm_model(id: &str) -> &'static ModelInfo {
+    LLM_MODELS.iter().find(|m| m.id == id).unwrap_or(&LLM_MODELS[1])
+}
+
+// ---------------------------------------------------------------- hardware
+
+#[derive(Clone, Debug, Default)]
+pub struct Hardware {
+    pub nvidia: bool,
+    pub gpu_name: Option<String>,
+    pub vram_gb: u64,
+}
+
+impl Hardware {
+    pub fn whisper_engine(&self, force_cpu: bool) -> Engine {
+        if self.nvidia && !force_cpu { Engine::WhisperCuda } else { Engine::WhisperCpu }
+    }
+
+    pub fn recommended_whisper(&self) -> &'static str {
+        if self.nvidia { "turbo" } else { "small" }
+    }
+
+    pub fn recommended_llm(&self) -> &'static str {
+        match self.vram_gb {
+            v if v >= 12 => "gemma-4-12b",
+            v if v >= 6 => "gemma-4-e4b",
+            _ => "gemma-4-e2b",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match (&self.gpu_name, self.nvidia) {
+            (Some(name), true) => format!("{name} ({} GB) — a IA local roda na placa de vídeo (CUDA/Vulkan).", self.vram_gb),
+            _ => "Nenhuma placa NVIDIA detectada — o Whisper roda no processador (mais lento) e o llama.cpp tenta usar Vulkan.".into(),
+        }
+    }
+}
+
+fn detect_hardware() -> Hardware {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let nvidia = Path::new(&windir).join("System32").join("nvcuda.dll").exists();
+    let mut hw = Hardware { nvidia, ..Default::default() };
+    if nvidia {
+        let out = Command::new("nvidia-smi")
+            .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(out) = out {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().next() {
+                let mut parts = line.split(',');
+                hw.gpu_name = parts.next().map(|s| s.trim().to_string());
+                hw.vram_gb = parts.next().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| (mb + 512) / 1024).unwrap_or(0);
+            }
+        }
+    }
+    hw
+}
+
+// ---------------------------------------------------------------- downloads
+
+#[derive(Clone, Debug, Default)]
+pub struct Download {
+    pub done: u64,
+    pub total: u64,
+    pub error: Option<String>,
+    pub finished: bool,
+}
+
+impl Download {
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { (self.done as f64 / self.total as f64) as f32 }
+    }
+}
+
+// ---------------------------------------------------------------- servidores
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct Server {
+    child: Child,
+    port: u16,
+    model: PathBuf,
+    engine: Engine,
+    no_gpu: bool,
+}
+
+impl Server {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerState {
+    Stopped,
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
+pub struct LocalManager {
+    pub hardware: Hardware,
+    root: PathBuf,
+    downloads: Mutex<HashMap<String, Download>>,
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    whisper: Mutex<Option<Server>>,
+    llama: Mutex<Option<Server>>,
+    whisper_state: Mutex<ServerState>,
+    llama_state: Mutex<ServerState>,
+    job: Mutex<Option<isize>>,
+}
+
+static LOCAL: OnceLock<LocalManager> = OnceLock::new();
+
+pub fn manager() -> &'static LocalManager {
+    LOCAL.get_or_init(LocalManager::new)
+}
+
+impl LocalManager {
+    fn new() -> Self {
+        let root = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Wisper").join("local");
+        let _ = std::fs::create_dir_all(root.join("models"));
+        let _ = std::fs::create_dir_all(root.join("engines"));
+        Self {
+            hardware: detect_hardware(),
+            root,
+            downloads: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+            whisper: Mutex::new(None),
+            llama: Mutex::new(None),
+            whisper_state: Mutex::new(ServerState::Stopped),
+            llama_state: Mutex::new(ServerState::Stopped),
+            job: Mutex::new(None),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn engine_dir(&self, e: Engine) -> PathBuf {
+        self.root.join("engines").join(e.dir_name())
+    }
+
+    pub fn model_path(&self, m: &ModelInfo) -> PathBuf {
+        self.root.join("models").join(m.file)
+    }
+
+    pub fn engine_installed(&self, e: Engine) -> bool {
+        self.find_exe(e).is_some()
+    }
+
+    fn find_exe(&self, e: Engine) -> Option<PathBuf> {
+        let dir = self.engine_dir(e);
+        let direct = dir.join(e.exe());
+        if direct.exists() {
+            return Some(direct);
+        }
+        // Os zips do whisper.cpp trazem os arquivos dentro de "Release/".
+        let nested = dir.join("Release").join(e.exe());
+        nested.exists().then_some(nested)
+    }
+
+    pub fn model_installed(&self, m: &ModelInfo) -> bool {
+        self.model_path(m).exists()
+    }
+
+    pub fn downloads(&self) -> HashMap<String, Download> {
+        self.downloads.lock().clone()
+    }
+
+    pub fn download_of(&self, id: &str) -> Option<Download> {
+        self.downloads.lock().get(id).cloned()
+    }
+
+    pub fn is_downloading(&self, id: &str) -> bool {
+        self.downloads.lock().get(id).is_some_and(|d| !d.finished)
+    }
+
+    pub fn whisper_state(&self) -> ServerState {
+        self.whisper_state.lock().clone()
+    }
+
+    pub fn llama_state(&self) -> ServerState {
+        self.llama_state.lock().clone()
+    }
+
+    /// Baixa (em segundo plano) o motor necessário e o modelo, se ainda não existirem.
+    pub fn install(&'static self, engine: Engine, model: &'static ModelInfo, on_progress: impl Fn() + Send + Sync + 'static) {
+        let on_progress = Arc::new(on_progress);
+        if !self.engine_installed(engine) && !self.is_downloading(&engine.download_id()) {
+            let cb = on_progress.clone();
+            self.spawn_download(engine.download_id(), engine.url(), DownloadKind::Engine(engine), move || cb());
+        }
+        let id = format!("model:{}", model.id);
+        if !self.model_installed(model) && !self.is_downloading(&id) {
+            let cb = on_progress.clone();
+            self.spawn_download(id, model.url.into(), DownloadKind::Model(model), move || cb());
+        }
+    }
+
+    pub fn cancel(&self, id: &str) {
+        if let Some(flag) = self.cancels.lock().get(id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn remove_model(&self, m: &ModelInfo) -> anyhow::Result<()> {
+        // Se o modelo estiver carregado, encerra o servidor antes de apagar.
+        for (slot, state) in [(&self.whisper, &self.whisper_state), (&self.llama, &self.llama_state)] {
+            let mut s = slot.lock();
+            if s.as_ref().is_some_and(|srv| srv.model == self.model_path(m)) {
+                *s = None;
+                *state.lock() = ServerState::Stopped;
+            }
+        }
+        std::fs::remove_file(self.model_path(m)).context("não foi possível apagar o modelo")?;
+        self.downloads.lock().remove(&format!("model:{}", m.id));
+        Ok(())
+    }
+
+    fn spawn_download(&'static self, id: String, url: String, kind: DownloadKind, notify: impl Fn() + Send + 'static) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancels.lock().insert(id.clone(), cancel.clone());
+        self.downloads.lock().insert(id.clone(), Download::default());
+        std::thread::spawn(move || {
+            let result = self.download(&id, &url, &kind, &cancel, &notify);
+            let mut map = self.downloads.lock();
+            if let Some(d) = map.get_mut(&id) {
+                d.finished = true;
+                if let Err(e) = result {
+                    log::error!("download {id}: {e:#}");
+                    d.error = Some(format!("{e:#}"));
+                }
+            }
+            drop(map);
+            self.cancels.lock().remove(&id);
+            notify();
+        });
+    }
+
+    fn download(
+        &self,
+        id: &str,
+        url: &str,
+        kind: &DownloadKind,
+        cancel: &AtomicBool,
+        notify: &(impl Fn() + Send),
+    ) -> anyhow::Result<()> {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(None)
+            .user_agent(concat!("Wisper/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let mut resp = client.get(url).send().context("falha de rede no download")?;
+        if !resp.status().is_success() {
+            bail!("o servidor respondeu {}", resp.status());
+        }
+        let total = resp.content_length().unwrap_or(0);
+        let tmp = self.root.join(format!("{}.part", id.replace(':', "-")));
+        let mut file = std::fs::File::create(&tmp).context("sem permissão para gravar o download")?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
+        let mut last_notify = Instant::now();
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                bail!("download cancelado");
+            }
+            let n = resp.read(&mut buf).context("conexão interrompida durante o download")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).context("disco cheio ou sem permissão")?;
+            done += n as u64;
+            if last_notify.elapsed() > Duration::from_millis(150) {
+                if let Some(d) = self.downloads.lock().get_mut(id) {
+                    d.done = done;
+                    d.total = total;
+                }
+                notify();
+                last_notify = Instant::now();
+            }
+        }
+        file.flush()?;
+        drop(file);
+        if total > 0 && done != total {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("download incompleto ({done} de {total} bytes)");
+        }
+        match kind {
+            DownloadKind::Model(m) => {
+                std::fs::rename(&tmp, self.model_path(m)).context("não foi possível salvar o modelo")?;
+            }
+            DownloadKind::Engine(e) => {
+                let dir = self.engine_dir(*e);
+                let _ = std::fs::remove_dir_all(&dir);
+                extract_zip(&tmp, &dir).context("falha ao extrair o motor")?;
+                let _ = std::fs::remove_file(&tmp);
+                if self.find_exe(*e).is_none() {
+                    bail!("o pacote baixado não contém {}", e.exe());
+                }
+            }
+        }
+        if let Some(d) = self.downloads.lock().get_mut(id) {
+            d.done = done;
+            d.total = total.max(done);
+        }
+        Ok(())
+    }
+
+    /// Mata processos filhos junto com o Wisper (mesmo se o app travar ou for encerrado).
+    fn assign_to_job(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        let mut job = self.job.lock();
+        unsafe {
+            if job.is_none() {
+                if let Ok(h) = CreateJobObjectW(None, None) {
+                    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    let _ = SetInformationJobObject(
+                        h,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const _,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    );
+                    *job = Some(h.0 as isize);
+                }
+            }
+            if let Some(h) = *job {
+                let _ = AssignProcessToJobObject(HANDLE(h as *mut _), HANDLE(child.as_raw_handle() as *mut _));
+            }
+        }
+    }
+
+    fn spawn_server(&self, engine: Engine, args: &[String], log_name: &str) -> anyhow::Result<(Child, u16)> {
+        let exe = self.find_exe(engine).ok_or_else(|| anyhow!("{} não instalado", engine.label()))?;
+        let port = free_port()?;
+        let log = std::fs::File::create(self.root.join(log_name)).ok();
+        let mut cmd = Command::new(&exe);
+        cmd.args(args)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null());
+        match log {
+            Some(f) => {
+                let f2 = f.try_clone().ok();
+                cmd.stdout(Stdio::from(f));
+                if let Some(f2) = f2 {
+                    cmd.stderr(Stdio::from(f2));
+                }
+            }
+            None => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        let child = cmd.spawn().with_context(|| format!("não foi possível iniciar {}", exe.display()))?;
+        self.assign_to_job(&child);
+        Ok((child, port))
+    }
+
+    /// Garante o whisper-server rodando com o modelo pedido e devolve a URL base.
+    pub fn ensure_whisper(&self, model: &ModelInfo, force_cpu: bool) -> anyhow::Result<String> {
+        let path = self.model_path(model);
+        if !path.exists() {
+            bail!("Baixe o modelo {} em \"Contas e IA → IA local\".", model.label);
+        }
+        // Qualquer motor serve para CPU: o build CUDA também roda no processador com --no-gpu.
+        let (engine, no_gpu) = match (force_cpu, self.engine_installed(Engine::WhisperCuda), self.engine_installed(Engine::WhisperCpu)) {
+            (false, true, _) if self.hardware.nvidia => (Engine::WhisperCuda, false),
+            (_, _, true) => (Engine::WhisperCpu, false),
+            (_, true, false) => (Engine::WhisperCuda, true),
+            _ => bail!("Baixe o motor do Whisper em \"Contas e IA → IA local\"."),
+        };
+        let mut slot = self.whisper.lock();
+        if let Some(srv) = slot.as_mut() {
+            if srv.alive() && srv.model == path && srv.engine == engine && srv.no_gpu == no_gpu {
+                return Ok(srv.url());
+            }
+        }
+        *slot = None;
+        *self.whisper_state.lock() = ServerState::Loading;
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+        let mut args: Vec<String> = vec![
+            "-m".into(),
+            path.to_string_lossy().to_string(),
+            "-l".into(),
+            "auto".into(),
+            "-t".into(),
+            threads.to_string(),
+            "--inference-path".into(),
+            "/v1/audio/transcriptions".into(),
+        ];
+        if no_gpu {
+            args.push("--no-gpu".into());
+        }
+        let result = (|| {
+            let (child, port) = self.spawn_server(engine, &args, "whisper-server.log")?;
+            let mut srv = Server { child, port, model: path.clone(), engine, no_gpu };
+            wait_whisper_ready(&mut srv)?;
+            let url = srv.url();
+            *slot = Some(srv);
+            Ok::<_, anyhow::Error>(url)
+        })();
+        *self.whisper_state.lock() = match &result {
+            Ok(_) => ServerState::Ready(if engine == Engine::WhisperCuda && !no_gpu {
+                "carregado na GPU (CUDA)".into()
+            } else {
+                "carregado no processador".into()
+            }),
+            Err(e) => ServerState::Failed(format!("{e:#}")),
+        };
+        result
+    }
+
+    /// Garante o llama-server rodando com o modelo pedido e devolve a URL base.
+    pub fn ensure_llama(&self, model: &ModelInfo) -> anyhow::Result<String> {
+        let path = self.model_path(model);
+        if !path.exists() {
+            bail!("Baixe o modelo {} em \"Contas e IA → IA local\".", model.label);
+        }
+        if !self.engine_installed(Engine::LlamaVulkan) {
+            bail!("Baixe o motor do llama.cpp em \"Contas e IA → IA local\".");
+        }
+        let mut slot = self.llama.lock();
+        if let Some(srv) = slot.as_mut() {
+            if srv.alive() && srv.model == path {
+                return Ok(srv.url());
+            }
+        }
+        *slot = None;
+        *self.llama_state.lock() = ServerState::Loading;
+        let mut args: Vec<String> = vec![
+            "-m".into(),
+            path.to_string_lossy().to_string(),
+            "-ngl".into(),
+            "99".into(),
+            "-c".into(),
+            "8192".into(),
+            "-np".into(),
+            "1".into(),
+            "--jinja".into(),
+            "--no-webui".into(),
+        ];
+        if model.reasoning {
+            // Raciocínio curto: modelos pequenos acertam bem mais as autocorreções.
+            args.extend(["--reasoning", "on", "--reasoning-budget", "200"].map(String::from));
+        } else {
+            args.extend(["--reasoning", "off"].map(String::from));
+        }
+        let result = (|| {
+            let (child, port) = self.spawn_server(Engine::LlamaVulkan, &args, "llama-server.log")?;
+            let mut srv = Server { child, port, model: path.clone(), engine: Engine::LlamaVulkan, no_gpu: false };
+            wait_llama_ready(&mut srv)?;
+            let url = srv.url();
+            *slot = Some(srv);
+            Ok::<_, anyhow::Error>(url)
+        })();
+        *self.llama_state.lock() = match &result {
+            Ok(_) => ServerState::Ready(if self.hardware.nvidia || self.hardware.gpu_name.is_some() {
+                "carregado na GPU (Vulkan)".into()
+            } else {
+                "carregado".into()
+            }),
+            Err(e) => ServerState::Failed(format!("{e:#}")),
+        };
+        result
+    }
+
+    pub fn unload_all(&self) {
+        *self.whisper.lock() = None;
+        *self.llama.lock() = None;
+        *self.whisper_state.lock() = ServerState::Stopped;
+        *self.llama_state.lock() = ServerState::Stopped;
+    }
+
+    pub fn disk_usage_mb(&self) -> u64 {
+        fn walk(p: &Path) -> u64 {
+            std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .map(|e| {
+                            let path = e.path();
+                            if path.is_dir() { walk(&path) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        walk(&self.root) / (1024 * 1024)
+    }
+}
+
+enum DownloadKind {
+    Engine(Engine),
+    Model(&'static ModelInfo),
+}
+
+fn free_port() -> anyhow::Result<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(l.local_addr()?.port())
+}
+
+fn extract_zip(zip_path: &Path, dest: &Path) -> anyhow::Result<()> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    std::fs::create_dir_all(dest)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else { continue };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = std::fs::File::create(&out)?;
+        std::io::copy(&mut entry, &mut f)?;
+    }
+    Ok(())
+}
+
+fn http() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build().expect("cliente HTTP")
+}
+
+/// Espera o modelo carregar e faz uma transcrição de aquecimento (compila kernels da GPU).
+fn wait_whisper_ready(srv: &mut Server) -> anyhow::Result<()> {
+    let silence = crate::audio::Recording { samples: vec![0.0; 8000], duration_ms: 500, peak: 0.0 }.to_wav();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < deadline {
+        if !srv.alive() {
+            bail!("o whisper-server encerrou ao carregar o modelo (veja whisper-server.log)");
+        }
+        let form = reqwest::blocking::multipart::Form::new()
+            .part("file", reqwest::blocking::multipart::Part::bytes(silence.clone()).file_name("a.wav"))
+            .text("response_format", "json");
+        if let Ok(r) = http().post(format!("{}/v1/audio/transcriptions", srv.url())).multipart(form).send() {
+            if r.status().is_success() {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    bail!("o Whisper local demorou demais para carregar")
+}
+
+/// Espera o /health e faz uma geração curta de aquecimento (o Vulkan compila shaders na 1ª vez).
+fn wait_llama_ready(srv: &mut Server) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        if !srv.alive() {
+            bail!("o llama-server encerrou ao carregar o modelo (veja llama-server.log)");
+        }
+        if let Ok(r) = http().get(format!("{}/health", srv.url())).send() {
+            if r.status().is_success() {
+                let warm = json!({
+                    "messages": [
+                        { "role": "system", "content": "Você limpa ditados. Responda só com o texto final." },
+                        { "role": "user", "content": "<transcript>\nteste de aquecimento\n</transcript>" }
+                    ],
+                    "max_tokens": 16
+                });
+                let _ = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(120))
+                    .build()?
+                    .post(format!("{}/v1/chat/completions", srv.url()))
+                    .json(&warm)
+                    .send();
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    bail!("o modelo local demorou demais para carregar")
+}

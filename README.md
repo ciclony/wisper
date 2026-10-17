@@ -16,12 +16,14 @@ Feito 100% em **Rust**, sem Electron:
 
 ## Recursos
 
+- **IA local, offline e grátis**: Whisper (whisper.cpp) + Gemma 4 (llama.cpp) na sua GPU, baixados e configurados com um clique. Menos de 1 s por ditado numa GPU moderna.
+- **Entrar com ChatGPT**: use o plano Plus/Pro para formatar e no modo comando, sem chave de API.
 - **Atalho global**, inclusive só com modificadores:
   - Ctrl+Win segurado = *push-to-talk*;
   - toque rápido ou Espaço = **mãos-livres**;
   - Esc cancela.
-  - O Win é "mascarado" para não abrir o Menu Iniciar. É possível gravar qualquer combinação, como Alt Direito sozinho.
-- **Modo comando** (Ctrl+Win+Alt): selecione um texto e diga "deixe mais formal", "traduza para inglês", "responda que aceito"… O resultado substitui a seleção.
+  - O Win é "mascarado" para não abrir o Menu Iniciar. Dá para gravar outra combinação (ex.: Alt Direito sozinho); teclas comuns sozinhas e atalhos repetidos são recusados.
+- **Modo comando** (Ctrl+Win+Alt): selecione um texto e diga "deixe mais formal", "traduza para inglês", "responda que aceito"… O resultado substitui a seleção. Sem seleção, pedidos como "escreva um e-mail…" geram texto novo.
 - **Contexto da tela** via UI Automation: app, título da janela, texto antes/depois do cursor e seleção. Campos de senha são ignorados e o recurso pode ser desligado.
 - **Estilos por app**: Slack casual, Outlook formal, VS Code técnico… As regras são editáveis.
 - **Dicionário pessoal** (nomes e jargões) e **atalhos de texto** (frase-gatilho → texto completo).
@@ -31,22 +33,57 @@ Feito 100% em **Rust**, sem Electron:
 - Ícone na bandeja, inicia com o Windows (minimizado) e instância única. Abrir de novo traz a janela.
 - **Temas claro, escuro ou do sistema.**
 
-## Provedores de IA ("logar com a IA que você assina")
+## IA local: offline, grátis e privada
+
+Em **Contas e IA → IA local** o Wisper baixa e roda tudo no seu computador:
+
+| Etapa | Motor | Modelos (Hugging Face) |
+|---|---|---|
+| Voz → texto | [whisper.cpp](https://github.com/ggml-org/whisper.cpp): build CUDA com GPU NVIDIA, CPU nos demais | Whisper Base, Small, **Large v3 Turbo**, Large v3 |
+| Texto → texto final | [llama.cpp](https://github.com/ggml-org/llama.cpp): build Vulkan (NVIDIA/AMD/Intel, cai para CPU sem GPU) | Gemma 4 E2B, E4B, **12B** |
+
+- O app detecta a placa de vídeo e indica os modelos recomendados. **"Configurar tudo automaticamente"** baixa e ativa tudo com um clique.
+- Os binários oficiais da ggml-org e os modelos ficam em `%LOCALAPPDATA%\Wisper\local`.
+- O Wisper sobe `whisper-server` e `llama-server` como processos filhos, sem janela e presos a um *Job Object* (morrem junto com o app), e conversa com eles por HTTP em `127.0.0.1`.
+- Os modelos ficam carregados na GPU entre um ditado e outro, com aquecimento na carga, para o 1º ditado não pagar a compilação de shaders.
+- Por que whisper.cpp e não llama.cpp para a voz: o llama.cpp não suporta a arquitetura do Whisper. O whisper.cpp é o projeto irmão, da mesma equipe e com o mesmo motor (ggml).
+
+Medido numa RTX 5070 Ti (16 GB), com 16 s de fala em português:
+
+| Configuração | Tempo total (voz → texto final) |
+|---|---|
+| Whisper Turbo (CUDA) + Gemma 4 12B (Vulkan) | **0,5–0,8 s** |
+| Whisper Turbo (CUDA) + Gemma 4 E4B, raciocínio curto | ~2 s |
+| Gemini Flash-Lite (nuvem, chamada única) | ~1,7–2,3 s |
+| Gemini Flash (nuvem, raciocínio "low") | ~5 s |
+| Whisper Turbo no processador (sem GPU), só transcrição | ~14 s |
+
+## Provedores de IA e contas
 
 São duas etapas independentes, configuradas em **Contas e IA**:
 
 | Etapa | Provedores |
 |---|---|
-| Voz → texto | OpenAI (`gpt-4o-transcribe`, `whisper-1`), Groq (Whisper), Google Gemini, servidor local compatível com OpenAI (faster-whisper-server, LocalAI, whisper.cpp) |
-| Texto → texto final | Anthropic Claude, OpenAI, Google Gemini, Groq, Ollama (local), servidor compatível (LM Studio, OpenRouter…), ou nenhum |
+| Voz → texto | **Whisper local**, Google Gemini, OpenAI (`gpt-4o-transcribe`, `whisper-1`), Groq (Whisper), servidor compatível com a API da OpenAI |
+| Texto → texto final | **llama.cpp local**, **ChatGPT (sua assinatura)**, Anthropic Claude, OpenAI, Google Gemini, Groq, Ollama, servidor compatível, ou nenhum |
 
-Com Gemini nas duas etapas, o áudio é transcrito e formatado **numa única chamada**.
+Com Gemini nas duas etapas, o áudio é transcrito e formatado **numa única chamada**. O app pede raciocínio "low" automaticamente aos modelos Flash 3.x.
 
-Sobre usar a *assinatura* (e não uma chave de API):
-- **ChatGPT Plus/Pro**: a OpenAI oferece "Sign in with ChatGPT / Use your ChatGPT plan" para apps parceiros. O botão já está na interface, desativado. Falta o cadastro do app na OpenAI e a implementação do OAuth.
-- **Claude Pro/Max e Google AI Pro**: os termos atuais da Anthropic e do Google **não permitem** que apps de terceiros usem a assinatura. O caminho é a chave de API (o Google AI Studio tem nível gratuito).
+### Entrar com ChatGPT (Plus/Pro)
 
-As chaves são cifradas com **DPAPI** (vinculadas ao seu usuário do Windows) e ficam só em `%APPDATA%\Wisper\settings.json`.
+Implementado segundo a [documentação oficial da OpenAI para apps locais/open-source](https://developers.openai.com/siwc/token-sharing-open-source):
+- registro dinâmico (`dynamic_agent_client`, sem chave nem segredo);
+- PKCE S256 e retorno do navegador em `http://127.0.0.1:1455/auth/callback`;
+- validação do ID token (emissor, público, validade, nonce) e do escopo `chatgpt.tokens.use.direct`;
+- *refresh token* rotativo, salvo cifrado assim que renovado, e revogação ao sair.
+
+A inferência usa a API Responses com `store:false` e `stream:true`.
+
+A OpenAI **não permite transcrição de áudio** pelo plano, então o ChatGPT é usado na etapa de formatação e no modo comando. **Whisper local + ChatGPT** = nenhuma chave de API.
+
+**Claude Pro/Max e Google AI Pro**: os termos da Anthropic e do Google **não permitem** o uso da assinatura por outros apps. O caminho é a chave de API; o Google AI Studio tem nível gratuito, mas atenção: no modelo `gemini-flash-latest` são só ~20 pedidos por dia, por isso o padrão é o `gemini-flash-lite-latest`.
+
+As chaves e os tokens são cifrados com **DPAPI** (vinculados ao seu usuário do Windows) e ficam só em `%APPDATA%\Wisper\settings.json`.
 
 ## Como compilar e usar
 
@@ -58,7 +95,7 @@ cargo build --release
 .\target\release\wisper.exe
 ```
 
-1. Na primeira execução abre **Contas e IA**. Escolha os provedores, cole as chaves e use **Testar**.
+1. Na primeira execução abre **Contas e IA**. O caminho mais simples é **IA local → Configurar tudo automaticamente**. Ou entre com o ChatGPT, ou cole uma chave de API, e use **Testar**.
 2. Clique em qualquer campo de texto (e-mail, chat, editor), segure **Ctrl+Win**, fale e solte.
 
 ## Arquitetura
@@ -70,6 +107,8 @@ hotkey.rs      hook WH_KEYBOARD_LL em thread própria (mascara o Win, ignora o A
 audio.rs       cpal/WASAPI → mono → 16 kHz PCM16/WAV; thread dedicada com timeout e auto-recuperação
 context.rs     app/título via Win32 + texto ao redor/seleção via UI Automation (COM)
 providers.rs   OpenAI/Groq/compatíveis (multipart + chat), Gemini (multimodal), Claude (Messages API)
+local.rs       IA local: catálogo, downloads com progresso, whisper-server/llama-server num Job Object
+chatgpt.rs     Sign in with ChatGPT: registro dinâmico, PKCE, callback local, refresh, API Responses (SSE)
 prompts.rs     prompts próprios de limpeza de ditado e de modo comando
 insert.rs      snapshot do clipboard (todos os formatos HGLOBAL) → Ctrl+V via SendInput → restauração
 overlay.rs     barra flutuante: janela em camadas, WS_EX_NOACTIVATE, renderizada por SDF (gfx.rs)
@@ -95,30 +134,42 @@ selftest.rs    autotestes de desenvolvimento
 ## Testes
 
 ```powershell
-cargo test                                   # unidades: hotkeys, snippets, espaçamento
+cargo test                                            # unidades: atalhos (validação/captura), snippets, espaçamento
 .\target\debug\wisper.exe --selftest keys mic overlay
-python tools\mock_ai.py                     # servidor de IA simulado (outro terminal)
-.\target\debug\wisper.exe --selftest providers
-.\target\debug\wisper.exe --selftest-engine  # ponta a ponta (use WISPER_DATA_DIR e WISPER_TEST_TONE=1)
+.\target\debug\wisper.exe --selftest local            # sobe whisper-server + llama-server na GPU
+.\target\debug\wisper.exe --selftest real asr=Local llm=Local tools\audio\ditado.wav tools\audio\lista.wav tools\audio\comando.wav
+.\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados
+.\target\debug\wisper.exe --selftest chatgpt-flow     # callback OAuth simulado (use WISPER_NO_BROWSER=1)
+.\target\debug\wisper.exe --selftest autostart mic-each hook
 ```
 
-A verificação de ponta a ponta já executada passou nestes pontos:
-- **Hook real com Ctrl+Win simulado** (`tools/simkeys.ps1`, aceito só em builds de debug): segurar e mãos-livres funcionam, e o Menu Iniciar não abre.
-- **Pipeline completo** (gravação → ASR → LLM → atalhos de texto → inserção) numa caixa de texto real.
-- **Clipboard** preservado após a colagem.
-- **Contexto** lido via UI Automation.
-- **Modo comando** substituindo a seleção.
-- **Mensagens de erro** reais de OpenAI, Claude e Gemini para chaves inválidas.
+- `tools/audio/` tem frases de teste em português geradas pela voz do Windows (`gen.ps1`). Elas cobrem vícios de fala, autocorreção, lista, comando e "escreva um e-mail".
+- Para a interface: `tools/simkeys.ps1` (teclas marcadas, aceitas pelo hook só em debug), `tools/textbox.ps1`, `tools/shot.ps1` e `tools/mock_ai.py`.
+- Variáveis de debug:
+  - `WISPER_DATA_DIR`: outra pasta de dados;
+  - `WISPER_TEST_AUDIO=arquivo.wav`: injeta a fala sem abrir o microfone;
+  - `WISPER_TEST_TONE=1`: injeta um tom sintético;
+  - `WISPER_NO_BROWSER=1`: não abre o navegador no login.
 
-Para outra pasta de dados, defina `WISPER_DATA_DIR`. Em debug, `WISPER_TEST_TONE=1` troca o áudio por um tom sintético.
+Verificado de ponta a ponta no app real:
+- Ditado e modo comando com a IA local, inserindo em outra janela.
+- Hook com a janela do Wisper em foco.
+- Troca de atalho: válido, inválido, Esc e duplicado.
+- Downloads com ativação automática.
+- Modo CPU.
+- Gemini real.
+- OAuth do ChatGPT até a troca de código.
+- Iniciar com o Windows.
+- Atalhos de texto.
+- Reprocessar a última gravação.
 
 ## Limitações conhecidas e próximos passos
 
 - **Envio de áudio por *streaming* durante a fala** (WebSocket/Realtime da OpenAI, Gemini Live), para resposta quase instantânea ao soltar a tecla, como os dois apps fazem. Hoje o envio acontece ao soltar.
 - **Compressão Opus** (cerca de 10x menos banda que WAV).
-- **"Entrar com ChatGPT"** (OAuth com PKCE e retorno pelo protocolo `wisper://`).
 - **Aprender com as correções**: observar o campo após colar e sugerir palavras para o dicionário.
 - **Fallback entre provedores**: se um passar do tempo limite, tentar outro, em "corrida".
 - **Esc durante o processamento**: hoje não interrompe; só cancela a gravação.
 - **Interface**: só em português; sons de início e fim e um instalador (MSI/MSIX) ainda não existem.
-- **Prompts**: os de formatação foram escritos do zero e não foram testados contra modelos reais (só contra o servidor simulado).
+- **Login com ChatGPT**: testado até a troca do código; o login final com uma conta real depende do usuário. A OpenAI descreve esse acesso como *preview* para apps open-source/locais.
+- **Microfone**: se o serviço de áudio do Windows travar (visto com headsets sem fio), o app não congela e explica o problema, mas o ditado só volta depois de reconectar o dispositivo ou reiniciar o serviço "Áudio do Windows".

@@ -249,16 +249,24 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
         // Modo "gravar atalho".
         if cfg.capturing {
-            if down && !l.capture.contains(&key) && key != vk::ESCAPE {
+            if down && !repeat && l.pressed.len() == 1 {
+                // Primeira tecla de uma nova combinação: descarta restos de capturas anteriores.
+                l.capture.clear();
+            }
+            if down && key == vk::ESCAPE && l.capture.is_empty() {
+                // Esc sozinho cancela a captura.
+                shared.cfg.lock().capturing = false;
+                let _ = shared.tx.send(HotkeyEvent::Captured(Vec::new()));
+                return true;
+            }
+            if down && !l.capture.contains(&key) {
                 l.capture.push(key);
             }
-            if !down && l.pressed.is_empty() {
+            if !down && l.pressed.is_empty() && !l.capture.is_empty() {
                 let combo = normalize(&l.capture);
                 l.capture.clear();
                 shared.cfg.lock().capturing = false;
-                if !combo.is_empty() {
-                    let _ = shared.tx.send(HotkeyEvent::Captured(combo));
-                }
+                let _ = shared.tx.send(HotkeyEvent::Captured(combo));
                 if is_win(key) {
                     mask_win();
                 }
@@ -346,10 +354,46 @@ mod tests {
     }
 
     #[test]
+    fn combo_validation() {
+        assert!(is_valid_combo(&[vk::CONTROL, vk::WIN]));
+        assert!(is_valid_combo(&[vk::RALT]));
+        assert!(is_valid_combo(&[0x77])); // F8
+        assert!(!is_valid_combo(&[0x41])); // A
+        assert!(!is_valid_combo(&[vk::SPACE]));
+        assert!(!is_valid_combo(&[0x41, 0x42]));
+        assert!(is_valid_combo(&[vk::CONTROL, vk::SHIFT, vk::SPACE]));
+    }
+
+    #[test]
     fn normalize_capture() {
         assert_eq!(normalize(&[vk::LWIN, vk::LCONTROL]), vec![vk::CONTROL, vk::WIN]);
         assert_eq!(normalize(&[vk::RALT]), vec![vk::RALT]);
         assert_eq!(normalize(&[vk::LSHIFT, vk::LALT, 0x20]), vec![vk::SHIFT, vk::ALT, 0x20]);
+    }
+}
+
+/// Mesmas teclas, em qualquer ordem.
+pub fn same_combo(a: &[u32], b: &[u32]) -> bool {
+    let (mut x, mut y) = (a.to_vec(), b.to_vec());
+    x.sort_unstable();
+    y.sort_unstable();
+    x == y
+}
+
+/// Uma combinação válida não pode ser uma tecla comum sozinha (bloquearia a digitação).
+pub fn is_valid_combo(keys: &[u32]) -> bool {
+    let is_modifier = |k: u32| {
+        matches!(
+            k,
+            vk::CONTROL | vk::SHIFT | vk::ALT | vk::WIN | vk::LCONTROL | vk::RCONTROL | vk::LSHIFT | vk::RSHIFT
+                | vk::LALT | vk::RALT | vk::RWIN
+        )
+    };
+    let is_free_single = |k: u32| matches!(k, 0x70..=0x87 | vk::RALT | vk::RCONTROL | 0x13 | 0x91);
+    match keys {
+        [] => false,
+        [k] => is_free_single(*k),
+        many => many.iter().any(|k| is_modifier(*k)),
     }
 }
 

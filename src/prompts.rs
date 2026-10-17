@@ -69,6 +69,16 @@ word unless it starts a new sentence, and do not repeat text that is already the
 - {lang_rule}
 - If the transcript is empty or only noise, return an empty response.
 
+Examples (transcript → output):
+- “hum então a gente se fala amanhã não quer dizer depois de amanhã” → “Então a gente se fala depois de amanhã.”
+- “manda pra Ana não pro Bruno o arquivo” → “Manda o arquivo pro Bruno.”
+- “the meeting is at 3 no actually 4 pm” → “The meeting is at 4 PM.”
+- “preciso de três coisas primeiro pão segundo leite terceiro café” → “Preciso de três coisas:
+1. Pão
+2. Leite
+3. Café”
+- “qual é o prazo do projeto vírgula você sabe ponto de interrogação” → “Qual é o prazo do projeto, você sabe?”
+
 Style for this app: {}",
         style_rules(style)
     )
@@ -119,8 +129,18 @@ no explanations, no Markdown fences unless the text itself is code.
 reply to this message, write something new.
 - Keep the language of the selected text unless the instruction asks for a translation; if there is \
 no selection, answer in the language of the instruction.
-- Preserve formatting conventions of the original (line breaks, lists, code) unless told otherwise."
+- Preserve formatting conventions of the original (line breaks, lists, code) unless told otherwise.
+- If there is no selected text and the instruction asks to change existing text (rewrite, shorten, translate, fix, make formal…), reply with exactly the single word NO_SELECTION — never ask the user for the text or explain anything.
+- If there is no selected text and the instruction asks you to write something new, write it."
         .to_string()
+}
+
+/// Classifica um comando de voz dado sem texto selecionado: EDIT (precisa de seleção) ou WRITE.
+pub fn command_kind_system() -> &'static str {
+    "Classify a voice command given to a writing assistant. Reply with exactly one word.
+EDIT = it asks to change text that already exists (rewrite, make formal, shorten, translate this, fix, summarize this, reply to this).
+WRITE = it asks to create new text from scratch (write an email to…, draft…, list ideas for…, compose…).
+Examples: \"deixe esse texto mais formal\" → EDIT; \"traduza para inglês\" → EDIT; \"resuma isso\" → EDIT; \"escreva um e-mail pedindo férias\" → WRITE; \"crie uma lista de compras\" → WRITE; \"make this shorter\" → EDIT."
 }
 
 pub fn command_user(settings: &Settings, ctx: &AppContext, instruction: &str) -> String {

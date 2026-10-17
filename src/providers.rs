@@ -49,11 +49,15 @@ fn key(settings: &Settings, id: &str, provider: &str) -> anyhow::Result<String> 
         .ok_or_else(|| anyhow!("Configure a chave de API do {provider} em \"Contas e IA\"."))
 }
 
-fn openai_base(settings: &Settings, asr: bool) -> (String, &'static str) {
-    if asr {
+fn openai_base(settings: &Settings, asr: bool) -> anyhow::Result<(String, &'static str)> {
+    Ok(if asr {
         match settings.asr_provider {
             AsrProvider::OpenAI => ("https://api.openai.com/v1".into(), "openai"),
             AsrProvider::Groq => ("https://api.groq.com/openai/v1".into(), "groq"),
+            AsrProvider::Local => {
+                let url = crate::local::manager().ensure_whisper(settings.local_whisper(), settings.whisper_force_cpu)?;
+                (format!("{url}/v1"), "")
+            }
             _ => (settings.custom_asr_url.trim_end_matches('/').to_string(), "custom"),
         }
     } else {
@@ -61,9 +65,13 @@ fn openai_base(settings: &Settings, asr: bool) -> (String, &'static str) {
             LlmProvider::OpenAI => ("https://api.openai.com/v1".into(), "openai"),
             LlmProvider::Groq => ("https://api.groq.com/openai/v1".into(), "groq"),
             LlmProvider::Ollama => (settings.ollama_url.trim_end_matches('/').to_string(), ""),
+            LlmProvider::Local => {
+                let url = crate::local::manager().ensure_llama(settings.local_llm())?;
+                (format!("{url}/v1"), "")
+            }
             _ => (settings.custom_llm_url.trim_end_matches('/').to_string(), "custom"),
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------- ASR
@@ -86,7 +94,7 @@ pub fn transcribe(settings: &Settings, input: &AsrInput) -> anyhow::Result<Strin
 }
 
 fn openai_transcribe(settings: &Settings, input: &AsrInput) -> anyhow::Result<String> {
-    let (base, key_id) = openai_base(settings, true);
+    let (base, key_id) = openai_base(settings, true)?;
     let model = settings.asr_model();
     let mut form = multipart::Form::new()
         .part(
@@ -145,16 +153,37 @@ pub fn gemini_audio(settings: &Settings, wav: &[u8], system: &str, user: &str) -
 
 fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<String> {
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let resp = client()
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .json(body)
-        .send()
-        .context("falha de rede ao chamar o Gemini")?;
+    let send = |body: &Value| {
+        client()
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(body)
+            .send()
+            .context("falha de rede ao chamar o Gemini")
+    };
+    // Limpar um ditado não exige raciocínio longo: "low" corta a latência pela metade
+    // nos modelos Flash 3.x. Modelos que não aceitam a opção recebem o pedido original.
+    let mut tuned = body.clone();
+    tuned["generationConfig"] = json!({ "thinkingConfig": { "thinkingLevel": "low" } });
+    let mut resp = send(&tuned)?;
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+        resp = send(body)?;
+    }
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return Err(api_error("Gemini", status, &text));
+        let mut err = api_error("Gemini", status, &text);
+        if text.contains("API key not valid") {
+            err = err.context("chave do Gemini inválida — confira em \"Contas e IA\"");
+        }
+        if status.as_u16() == 429 {
+            let free = text.contains("free_tier");
+            return Err(anyhow!(
+                "a cota {}do Gemini para o modelo {model} acabou. Troque o modelo (ex.: gemini-flash-lite-latest) ou use o Whisper local em \"Contas e IA\".",
+                if free { "gratuita " } else { "" }
+            ));
+        }
+        return Err(err);
     }
     let v: Value = serde_json::from_str(&text).context("resposta do Gemini inválida")?;
     let parts = v
@@ -181,6 +210,10 @@ fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<Strin
 pub fn complete(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
     match settings.llm_provider {
         LlmProvider::None => bail!("nenhum modelo de linguagem configurado"),
+        LlmProvider::ChatGpt => {
+            let token = crate::chatgpt::access_token(crate::settings::global())?;
+            crate::chatgpt::complete(&token, &settings.chatgpt_model, system, user)
+        }
         LlmProvider::Anthropic => anthropic(settings, system, user),
         LlmProvider::Gemini => {
             let k = key(settings, "gemini", "Google Gemini")?;
@@ -250,7 +283,7 @@ fn anthropic(settings: &Settings, system: &str, user: &str) -> anyhow::Result<St
 
 /// Chat Completions compatível com OpenAI (OpenAI, Groq, Ollama, LM Studio, OpenRouter...).
 fn openai_chat(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
-    let (base, key_id) = openai_base(settings, false);
+    let (base, key_id) = openai_base(settings, false)?;
     let model = settings.llm_model();
     if model.trim().is_empty() {
         bail!("Informe o nome do modelo em \"Contas e IA\".");

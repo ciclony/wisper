@@ -88,6 +88,19 @@ pub struct WisperApp {
     /// Quadros restantes para reesconder a janela ao iniciar com `--minimized`
     /// (o eframe sempre a mostra depois do primeiro quadro).
     hide_frames: u8,
+    notice_seen: (Option<String>, std::time::Instant),
+    /// Modelos locais a ativar assim que o download terminar: (é whisper?, id).
+    pending_use: Vec<(bool, &'static str)>,
+    /// Volta a rolagem ao topo na próxima renderização (troca de página).
+    scroll_top: bool,
+    chat: Arc<Mutex<ChatState>>,
+}
+
+#[derive(Default)]
+struct ChatState {
+    busy: Option<String>,
+    models: Option<Vec<crate::chatgpt::ChatModel>>,
+    loading_models: bool,
 }
 
 const KEY_LINKS: [(&str, &str, &str); 4] = [
@@ -141,6 +154,10 @@ impl WisperApp {
             capturing: None,
             devices: audio::list_input_devices(),
             hide_frames: if start_hidden { 4 } else { 0 },
+            notice_seen: (None, std::time::Instant::now()),
+            pending_use: Vec::new(),
+            scroll_top: false,
+            chat: Arc::default(),
         }
     }
 
@@ -228,13 +245,38 @@ impl eframe::App for WisperApp {
         let dark = ctx.global_style().visuals.dark_mode;
         self.shared.overlay.set_dark(dark);
 
-        // Resultado do modo "gravar atalho".
-        let captured = self.shared.status.lock().captured_hotkey.take();
-        if let (Some(keys), Some(target)) = (captured, self.capturing.take()) {
-            self.edit(ctx, |s| match target {
-                HotkeyTarget::Dictate => s.hotkey_dictate = keys,
-                HotkeyTarget::Command => s.hotkey_command = keys,
-            });
+        // Resultado do modo "gravar atalho" (só consome `capturing` quando chega uma captura).
+        if let Some(target) = self.capturing {
+            let captured = self.shared.status.lock().captured_hotkey.take();
+            if let Some(keys) = captured {
+                self.capturing = None;
+                let s = self.settings();
+                let other = match target {
+                    HotkeyTarget::Dictate => &s.hotkey_command,
+                    HotkeyTarget::Command => &s.hotkey_dictate,
+                };
+                let problem = if keys.is_empty() {
+                    None // Esc: captura cancelada
+                } else if !hotkey::is_valid_combo(&keys) {
+                    Some(format!(
+                        "\"{}\" não pode ser usado sozinho, pois atrapalharia a digitação. Combine com Ctrl, Alt, Shift ou Win, ou use uma tecla F.",
+                        keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>().join(" + ")
+                    ))
+                } else if hotkey::same_combo(&keys, other) {
+                    Some("Esse atalho já está em uso pelo outro modo.".into())
+                } else {
+                    let label = keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>().join(" + ");
+                    self.edit(ctx, |s| match target {
+                        HotkeyTarget::Dictate => s.hotkey_dictate = keys,
+                        HotkeyTarget::Command => s.hotkey_command = keys,
+                    });
+                    self.shared.status.lock().notice = Some(format!("Atalho alterado para {label}."));
+                    None
+                };
+                if let Some(msg) = problem {
+                    self.shared.status.lock().last_error = Some(msg);
+                }
+            }
         }
     }
 
@@ -257,10 +299,13 @@ impl eframe::App for WisperApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 36, right: 28, top: 22, bottom: 8 }))
             .show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+                if std::mem::take(&mut self.scroll_top) {
+                    area = area.vertical_scroll_offset(0.0);
+                }
+                area.show(ui, |ui| {
                     let w = ui.available_width().min(880.0);
                     ui.set_max_width(w);
-                    self.banners(ui);
                     match self.page {
                         Page::Home => self.page_home(ui, phase),
                         Page::History => self.page_history(ui),
@@ -273,6 +318,7 @@ impl eframe::App for WisperApp {
                     ui.add_space(24.0);
                 });
             });
+        self.toasts(&ctx);
     }
 }
 
@@ -317,6 +363,7 @@ impl WisperApp {
             }
             if resp.clicked() {
                 self.page = page;
+                self.scroll_top = true;
                 self.refresh_history(true);
             }
             ui.add_space(-6.0);
@@ -350,23 +397,52 @@ impl WisperApp {
         }
     }
 
-    fn banners(&mut self, ui: &mut egui::Ui) {
+    /// Notificações flutuantes no canto inferior direito (não deslocam o conteúdo).
+    /// Avisos somem sozinhos após alguns segundos; erros ficam até serem fechados.
+    fn toasts(&mut self, ctx: &egui::Context) {
         let (err, notice) = {
             let s = self.shared.status.lock();
             (s.last_error.clone(), s.notice.clone())
         };
-        if let Some(e) = err {
-            if banner(ui, BannerKind::Error, &e) {
-                self.shared.status.lock().last_error = None;
-            }
-            ui.add_space(8.0);
+        if notice != self.notice_seen.0 {
+            self.notice_seen = (notice.clone(), std::time::Instant::now());
         }
-        if let Some(n) = notice {
-            if banner(ui, BannerKind::Info, &n) {
+        if notice.is_some() {
+            if self.notice_seen.1.elapsed() > std::time::Duration::from_secs(5) {
                 self.shared.status.lock().notice = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
-            ui.add_space(8.0);
         }
+        if err.is_none() && notice.is_none() {
+            return;
+        }
+        let p = palette(ctx);
+        let shadow = ctx.global_style().visuals.popup_shadow;
+        egui::Area::new(egui::Id::unique("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                for (kind, text, is_err) in [
+                    (BannerKind::Error, err.as_deref(), true),
+                    (BannerKind::Info, notice.as_deref(), false),
+                ] {
+                    let Some(text) = text else { continue };
+                    Frame::new().fill(p.card).corner_radius(CornerRadius::same(10)).shadow(shadow).show(ui, |ui| {
+                        ui.set_width(440.0);
+                        if banner(ui, kind, text) {
+                            let mut st = self.shared.status.lock();
+                            if is_err {
+                                st.last_error = None;
+                            } else {
+                                st.notice = None;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     // ------------------------------------------------------------------- Início
@@ -404,6 +480,7 @@ impl WisperApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if primary_button(ui, "Configurar IA").clicked() {
                             self.page = Page::Ai;
+                            self.scroll_top = true;
                         }
                     });
                 });
@@ -472,6 +549,7 @@ impl WisperApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ghost_button(ui, Some(icon::HISTORY), "Ver tudo").clicked() {
                     self.page = Page::History;
+                    self.scroll_top = true;
                 }
             });
         });
@@ -797,27 +875,9 @@ impl WisperApp {
             "Escolha quais IAs transcrevem sua voz e formatam o texto. Suas chaves ficam cifradas neste computador (DPAPI do Windows).",
         );
 
-        card(ui, |ui| {
-            section_title(ui, icon::SHIELD, "Sobre usar sua assinatura");
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "• ChatGPT Plus/Pro: a OpenAI oferece \"Sign in with ChatGPT\" para apps parceiros — previsto numa próxima versão do Wisper.\n\
-                         • Claude Pro/Max e Gemini (Google AI Pro): os termos da Anthropic e do Google não permitem que apps de terceiros usem a assinatura. \
-                         Use uma chave de API (o Google AI Studio tem nível gratuito).\n\
-                         • Sem custo e offline: aponte o reconhecimento para um servidor Whisper local e a formatação para o Ollama.",
-                    )
-                    .size(13.5)
-                    .color(p.text_muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let b = egui::Button::new(RichText::new("Entrar com ChatGPT (em breve)").color(p.text_muted));
-                ui.add_enabled(false, b);
-            });
-        });
+        self.local_card(ui);
+        ui.add_space(12.0);
+        self.chatgpt_card(ui);
         ui.add_space(12.0);
 
         let s = self.settings();
@@ -837,12 +897,25 @@ impl WisperApp {
                 self.edit(&ctx, |x| x.asr_provider = asr);
             }
             let s = self.settings();
-            let mut model = s.asr_model();
-            setting_row(ui, "Modelo", "", |ui| {
-                model_picker(ui, "asr-model", &mut model, s.asr_provider.suggested_models());
-            });
-            if model != s.asr_model() {
-                self.edit(&ctx, |x| x.set_asr_model(model));
+            if s.asr_provider == AsrProvider::Local {
+                let m = s.local_whisper();
+                let installed = crate::local::manager().model_installed(m);
+                muted(
+                    ui,
+                    &if installed {
+                        format!("Usando {} no seu computador (escolha o modelo em \"IA local\", acima).", m.label)
+                    } else {
+                        format!("Baixe o {} em \"IA local\", acima, para começar.", m.label)
+                    },
+                );
+            } else {
+                let mut model = s.asr_model();
+                setting_row(ui, "Modelo", "", |ui| {
+                    model_picker(ui, "asr-model", &mut model, s.asr_provider.suggested_models());
+                });
+                if model != s.asr_model() {
+                    self.edit(&ctx, |x| x.set_asr_model(model));
+                }
             }
             if s.asr_provider == AsrProvider::Custom {
                 let mut url = s.custom_asr_url.clone();
@@ -876,7 +949,7 @@ impl WisperApp {
                 self.edit(&ctx, |x| x.llm_provider = llm);
             }
             let s = self.settings();
-            if s.llm_provider != LlmProvider::None {
+            if !matches!(s.llm_provider, LlmProvider::None | LlmProvider::Local | LlmProvider::ChatGpt) {
                 let mut model = s.llm_model();
                 setting_row(ui, "Modelo", "", |ui| {
                     model_picker(ui, "llm-model", &mut model, s.llm_provider.suggested_models());
@@ -908,6 +981,26 @@ impl WisperApp {
                 LlmProvider::None => {
                     muted(ui, "O texto será inserido exatamente como foi transcrito. O modo comando fica indisponível.");
                 }
+                LlmProvider::Local => {
+                    let m = s.local_llm();
+                    let installed = crate::local::manager().model_installed(m);
+                    muted(
+                        ui,
+                        &if installed {
+                            format!("Usando {} no seu computador (escolha o modelo em \"IA local\", acima).", m.label)
+                        } else {
+                            format!("Baixe o {} em \"IA local\", acima, para começar.", m.label)
+                        },
+                    );
+                }
+                LlmProvider::ChatGpt => match crate::chatgpt::credentials(&s) {
+                    Some(c) => {
+                        muted(ui, &format!("Conectado como {} · modelo {}.", c.email, if s.chatgpt_model.is_empty() { "—" } else { &s.chatgpt_model }));
+                    }
+                    None => {
+                        muted(ui, "Entre com sua conta no cartão \"ChatGPT\", acima.");
+                    }
+                },
                 other => {
                     if other.key_id() != s.asr_provider.key_id() {
                         self.key_row(ui, other.key_id(), false);
@@ -948,6 +1041,414 @@ impl WisperApp {
                     });
                 });
             }
+        });
+    }
+
+    // ------------------------------------------------------------------- IA local
+
+    fn local_card(&mut self, ui: &mut egui::Ui) {
+        use crate::local::{LLM_MODELS, ServerState, WHISPER_MODELS};
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        let lm = crate::local::manager();
+        let s = self.settings();
+
+        // Ativa modelos cujo download acabou de terminar.
+        let mut activated = Vec::new();
+        self.pending_use.retain(|(whisper, id)| {
+            let m = if *whisper { crate::local::whisper_model(id) } else { crate::local::llm_model(id) };
+            let engine_ok = if *whisper {
+                lm.engine_installed(lm.hardware.whisper_engine(s.whisper_force_cpu)) || lm.engine_installed(crate::local::Engine::WhisperCpu)
+            } else {
+                lm.engine_installed(crate::local::Engine::LlamaVulkan)
+            };
+            if lm.model_installed(m) && engine_ok {
+                activated.push((*whisper, *id));
+                false
+            } else {
+                !lm.download_of(&format!("model:{id}")).is_some_and(|d| d.finished && d.error.is_some())
+            }
+        });
+        for (whisper, id) in activated {
+            self.use_local(&ctx, whisper, id);
+        }
+
+        let busy = lm.downloads().values().any(|d| !d.finished)
+            || matches!(lm.whisper_state(), ServerState::Loading)
+            || matches!(lm.llama_state(), ServerState::Loading);
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+
+        card(ui, |ui| {
+            section_title(ui, icon::BOLT, "IA local — offline, grátis e privada");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Roda no seu computador: whisper.cpp transcreve a voz e llama.cpp (Gemma 4) formata o texto. \
+                         Nada sai da sua máquina e não precisa de assinatura nem chave.",
+                    )
+                    .size(13.5)
+                    .color(p.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            Frame::new().fill(p.accent_soft).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(icon_text('\u{E7F4}', 14.0, p.accent));
+                    ui.add(egui::Label::new(RichText::new(lm.hardware.summary()).size(13.0).color(p.text)).wrap());
+                });
+            });
+
+            let whisper_rec = crate::local::whisper_model(lm.hardware.recommended_whisper());
+            let llm_rec = crate::local::llm_model(lm.hardware.recommended_llm());
+            let all_ready = s.asr_provider == AsrProvider::Local
+                && s.llm_provider == LlmProvider::Local
+                && lm.model_installed(s.local_whisper())
+                && lm.model_installed(s.local_llm());
+            if !all_ready {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let missing: u64 = [whisper_rec, llm_rec].iter().filter(|m| !lm.model_installed(m)).map(|m| m.size_mb).sum();
+                    let label = if missing == 0 {
+                        "Ativar a IA local (modelos já baixados)".to_string()
+                    } else {
+                        format!("Configurar tudo automaticamente (≈{})", format_size(missing))
+                    };
+                    if primary_button(ui, label)
+                        .on_hover_text(format!("Baixa e ativa {} + {}, os recomendados para o seu computador.", whisper_rec.label, llm_rec.label))
+                        .clicked()
+                    {
+                        self.download_local(&ctx, true, whisper_rec);
+                        self.download_local(&ctx, false, llm_rec);
+                    }
+                    muted(ui, &format!("{} + {}", whisper_rec.label, llm_rec.label));
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.label(semibold("Reconhecimento de voz (whisper.cpp)", 14.5).color(p.text));
+            for m in WHISPER_MODELS.iter() {
+                self.local_model_row(ui, true, m, m.id == whisper_rec.id);
+            }
+            ui.add_space(8.0);
+            ui.label(semibold("Formatação do texto (llama.cpp)", 14.5).color(p.text));
+            for m in LLM_MODELS.iter() {
+                self.local_model_row(ui, false, m, m.id == llm_rec.id);
+            }
+
+            ui.add_space(8.0);
+            let state_text = |st: ServerState| match st {
+                ServerState::Stopped => ("não carregado".to_string(), p.text_muted),
+                ServerState::Loading => ("carregando…".to_string(), p.accent),
+                ServerState::Ready(d) => (d, p.success),
+                ServerState::Failed(e) => (format!("falhou: {e}"), p.danger),
+            };
+            ui.horizontal_wrapped(|ui| {
+                let (w, wc) = state_text(lm.whisper_state());
+                let (l, lc) = state_text(lm.llama_state());
+                ui.label(RichText::new("Whisper:").size(13.0).color(p.text_muted));
+                ui.label(RichText::new(w).size(13.0).color(wc));
+                ui.label(RichText::new("  ·  Formatação:").size(13.0).color(p.text_muted));
+                ui.label(RichText::new(l).size(13.0).color(lc));
+            });
+            ui.horizontal(|ui| {
+                if ghost_button(ui, Some(icon::BOLT), "Carregar agora").on_hover_text("Carrega os modelos em uso na memória da GPU").clicked() {
+                    preload_local(self.shared.settings.read().clone(), ctx.clone(), true);
+                }
+                if ghost_button(ui, Some(icon::CLOSE), "Liberar memória").on_hover_text("Descarrega os modelos (recarregam no próximo ditado)").clicked() {
+                    lm.unload_all();
+                }
+                if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(lm.root()).spawn();
+                }
+                muted(ui, &format!("{} em disco", format_size(lm.disk_usage_mb())));
+            });
+            let mut preload = s.preload_local;
+            setting_row(ui, "Carregar ao abrir o Wisper", "O primeiro ditado sai instantâneo (usa memória da GPU enquanto o app está aberto).", |ui| {
+                toggle(ui, &mut preload);
+            });
+            if preload != s.preload_local {
+                self.edit(&ctx, |x| x.preload_local = preload);
+            }
+            if lm.hardware.nvidia {
+                let mut cpu = s.whisper_force_cpu;
+                setting_row(ui, "Rodar o Whisper no processador", "Use se a placa de vídeo estiver ocupada (ex.: jogos). Bem mais lento.", |ui| {
+                    toggle(ui, &mut cpu);
+                });
+                if cpu != s.whisper_force_cpu {
+                    self.edit(&ctx, |x| x.whisper_force_cpu = cpu);
+                    lm.unload_all();
+                }
+            }
+        });
+    }
+
+    fn local_model_row(&mut self, ui: &mut egui::Ui, whisper: bool, m: &'static crate::local::ModelInfo, recommended: bool) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        let lm = crate::local::manager();
+        let s = self.settings();
+        let installed = lm.model_installed(m);
+        let in_use = if whisper {
+            s.asr_provider == AsrProvider::Local && s.local_whisper().id == m.id
+        } else {
+            s.llm_provider == LlmProvider::Local && s.local_llm().id == m.id
+        };
+        let engine = if whisper { lm.hardware.whisper_engine(s.whisper_force_cpu) } else { crate::local::Engine::LlamaVulkan };
+        let dl = lm.download_of(&format!("model:{}", m.id));
+        let engine_dl = lm.download_of(&format!("engine:{}", if whisper { if engine == crate::local::Engine::WhisperCuda { "whisper-cuda" } else { "whisper-cpu" } } else { "llama-vulkan" }));
+        let pending = self.pending_use.iter().any(|(w, id)| *w == whisper && *id == m.id);
+
+        Frame::new()
+            .fill(if in_use { p.accent_soft } else { p.card_hover.gamma_multiply(0.5) })
+            .stroke(Stroke::new(1.0, if in_use { p.accent.gamma_multiply(0.5) } else { p.stroke }))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 250.0).max(220.0));
+                        ui.horizontal(|ui| {
+                            ui.label(semibold(m.label, 14.0).color(p.text));
+                            ui.label(RichText::new(format_size(m.size_mb)).size(12.0).color(p.text_muted));
+                            if recommended {
+                                ui.label(RichText::new("recomendado para seu PC").size(11.5).color(p.accent));
+                            }
+                        });
+                        ui.add(egui::Label::new(RichText::new(m.description).size(12.5).color(p.text_muted)).wrap());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let downloading = dl.as_ref().is_some_and(|d| !d.finished) || (pending && engine_dl.as_ref().is_some_and(|d| !d.finished));
+                        if downloading {
+                            if icon_button(ui, icon::CLOSE, "Cancelar download").clicked() {
+                                lm.cancel(&format!("model:{}", m.id));
+                                self.pending_use.retain(|(w, id)| !(*w == whisper && *id == m.id));
+                            }
+                            let (frac, label) = match (&dl, &engine_dl) {
+                                (Some(d), _) if !d.finished => (d.fraction(), format!("{:.0}% de {}", d.fraction() * 100.0, format_size(m.size_mb))),
+                                (_, Some(e)) if !e.finished => (e.fraction(), format!("motor {:.0}%", e.fraction() * 100.0)),
+                                _ => (1.0, "concluindo…".into()),
+                            };
+                            ui.add(egui::ProgressBar::new(frac).desired_width(190.0).text(RichText::new(label).size(12.0)));
+                        } else if let Some(err) = dl.as_ref().and_then(|d| d.error.clone()).filter(|_| !installed) {
+                            if ghost_button(ui, Some(icon::REFRESH), "Tentar de novo").clicked() {
+                                self.download_local(&ctx, whisper, m);
+                            }
+                            ui.label(icon_text(icon::WARNING, 13.0, p.danger)).on_hover_text(err);
+                        } else if !installed {
+                            if ghost_button(ui, Some('\u{E896}'), "Baixar e usar").clicked() {
+                                self.download_local(&ctx, whisper, m);
+                            }
+                        } else {
+                            if icon_button(ui, icon::DELETE, "Excluir do disco").clicked() {
+                                if let Err(e) = lm.remove_model(m) {
+                                    self.shared.status.lock().last_error = Some(format!("{e:#}"));
+                                }
+                            }
+                            if in_use {
+                                ui.label(RichText::new("em uso").color(p.success).size(13.0));
+                                ui.label(icon_text(icon::CHECK, 13.0, p.success));
+                            } else if primary_button(ui, "Usar").clicked() {
+                                self.use_local(&ctx, whisper, m.id);
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    fn download_local(&mut self, ctx: &egui::Context, whisper: bool, m: &'static crate::local::ModelInfo) {
+        let lm = crate::local::manager();
+        let engine = if whisper {
+            lm.hardware.whisper_engine(self.settings().whisper_force_cpu)
+        } else {
+            crate::local::Engine::LlamaVulkan
+        };
+        let c = ctx.clone();
+        lm.install(engine, m, move || c.request_repaint());
+        if !self.pending_use.iter().any(|(w, id)| *w == whisper && *id == m.id) {
+            self.pending_use.push((whisper, m.id));
+        }
+    }
+
+    fn use_local(&mut self, ctx: &egui::Context, whisper: bool, id: &'static str) {
+        self.edit(ctx, |x| {
+            if whisper {
+                x.asr_provider = AsrProvider::Local;
+                x.local_whisper_model = id.to_string();
+            } else {
+                x.llm_provider = LlmProvider::Local;
+                x.local_llm_model = id.to_string();
+            }
+        });
+        self.shared.status.lock().notice = Some(format!(
+            "{} ativado. Carregando na memória…",
+            if whisper { crate::local::whisper_model(id).label } else { crate::local::llm_model(id).label }
+        ));
+        preload_local(self.shared.settings.read().clone(), ctx.clone(), true);
+    }
+
+    // ------------------------------------------------------------------- ChatGPT
+
+    fn chatgpt_card(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        let s = self.settings();
+        let creds = crate::chatgpt::credentials(&s);
+        let busy = self.chat.lock().busy.clone();
+        if busy.is_some() || self.chat.lock().loading_models {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        card(ui, |ui| {
+            section_title(ui, icon::AI, "ChatGPT — use sua assinatura Plus/Pro");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Entre com sua conta e o Wisper usa o seu plano do ChatGPT para formatar o texto e no modo comando, sem chave de API. \
+                         A OpenAI não permite transcrever áudio pelo plano, então combine com o Whisper local (ou outro reconhecimento).",
+                    )
+                    .size(13.5)
+                    .color(p.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            match (&creds, &busy) {
+                (_, Some(msg)) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(msg).color(p.text));
+                    });
+                }
+                (None, None) => {
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Entrar com ChatGPT").clicked() {
+                            self.chatgpt_sign_in(&ctx);
+                        }
+                        muted(ui, "Abre o login da OpenAI no seu navegador.");
+                    });
+                }
+                (Some(c), None) => {
+                    if self.chat.lock().models.is_none() && !self.chat.lock().loading_models {
+                        self.chatgpt_load_models(&ctx);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(icon_text(icon::CHECK, 14.0, p.success));
+                        ui.label(RichText::new(format!("Conectado como {}", if c.email.is_empty() { &c.subject } else { &c.email })).color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, None, "Sair").clicked() {
+                                let mut tmp = self.settings();
+                                let confirmed = crate::chatgpt::sign_out(&mut tmp);
+                                self.edit(&ctx, |x| {
+                                    x.secrets = tmp.secrets.clone();
+                                    if x.llm_provider == LlmProvider::ChatGpt {
+                                        x.llm_provider = LlmProvider::None;
+                                    }
+                                });
+                                self.chat.lock().models = None;
+                                self.shared.status.lock().notice = Some(if confirmed {
+                                    "Você saiu da conta do ChatGPT.".into()
+                                } else {
+                                    "Credenciais apagadas, mas a revogação na OpenAI não foi confirmada. Você pode desconectar o Wisper nas configurações do ChatGPT.".into()
+                                });
+                            }
+                        });
+                    });
+                    let models = self.chat.lock().models.clone();
+                    let mut chosen = s.chatgpt_model.clone();
+                    setting_row(ui, "Modelo", "Modelos liberados para a sua conta.", |ui| match &models {
+                        Some(list) if !list.is_empty() => {
+                            let current = list.iter().find(|m| m.slug == chosen).map(|m| m.name.clone()).unwrap_or_else(|| chosen.clone());
+                            egui::ComboBox::from_id_salt("chatgpt-model").selected_text(current).width(260.0).show_ui(ui, |ui| {
+                                for m in list {
+                                    ui.selectable_value(&mut chosen, m.slug.clone(), &m.name);
+                                }
+                            });
+                        }
+                        _ => {
+                            ui.spinner();
+                        }
+                    });
+                    if chosen != s.chatgpt_model {
+                        self.edit(&ctx, |x| x.chatgpt_model = chosen);
+                    }
+                    if s.llm_provider != LlmProvider::ChatGpt && primary_button(ui, "Usar o ChatGPT para formatar").clicked() {
+                        self.edit(&ctx, |x| x.llm_provider = LlmProvider::ChatGpt);
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            muted(ui, "Claude Pro/Max e Google AI Pro: os termos da Anthropic e do Google não permitem o uso da assinatura por outros apps — use uma chave de API (o Gemini tem nível gratuito).");
+        });
+    }
+
+    fn chatgpt_sign_in(&mut self, ctx: &egui::Context) {
+        self.chat.lock().busy = Some("Aguardando você entrar no navegador…".into());
+        let chat = self.chat.clone();
+        let status = self.shared.status.clone();
+        let global = self.shared.settings.clone();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let mut tmp = global.read().clone();
+            let result = crate::chatgpt::sign_in(&mut tmp);
+            {
+                let mut g = global.write();
+                g.chatgpt_host_id = tmp.chatgpt_host_id.clone();
+                g.chatgpt_client_id = tmp.chatgpt_client_id.clone();
+                match tmp.secrets.get("chatgpt") {
+                    Some(v) => {
+                        g.secrets.insert("chatgpt".into(), v.clone());
+                    }
+                    None => {
+                        g.secrets.remove("chatgpt");
+                    }
+                }
+                g.save();
+            }
+            let mut st = chat.lock();
+            st.busy = None;
+            st.models = None;
+            drop(st);
+            match result {
+                Ok(email) => status.lock().notice = Some(format!("ChatGPT conectado: {email}.")),
+                Err(e) => status.lock().last_error = Some(format!("Login do ChatGPT: {e:#}")),
+            }
+            c.request_repaint();
+        });
+    }
+
+    fn chatgpt_load_models(&mut self, ctx: &egui::Context) {
+        self.chat.lock().loading_models = true;
+        let chat = self.chat.clone();
+        let status = self.shared.status.clone();
+        let global = self.shared.settings.clone();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let r = crate::chatgpt::access_token(&global).and_then(|t| crate::chatgpt::models(&t));
+            let mut st = chat.lock();
+            st.loading_models = false;
+            match r {
+                Ok(list) => {
+                    if global.read().chatgpt_model.is_empty() {
+                        if let Some(first) = list.first() {
+                            let mut g = global.write();
+                            g.chatgpt_model = first.slug.clone();
+                            g.save();
+                        }
+                    }
+                    st.models = Some(list);
+                }
+                Err(e) => {
+                    st.models = Some(Vec::new());
+                    status.lock().last_error = Some(format!("ChatGPT: {e:#}"));
+                }
+            }
+            c.request_repaint();
         });
     }
 
@@ -1028,7 +1529,7 @@ impl WisperApp {
                             hotkey::cancel_capture();
                             self.capturing = None;
                         }
-                        ui.label(RichText::new("Pressione a nova combinação…").color(p.accent));
+                        ui.label(RichText::new("Pressione a nova combinação… (Esc cancela)").color(p.accent));
                     } else {
                         if ghost_button(ui, Some(icon::KEYBOARD), "Alterar").clicked() {
                             self.capturing = Some(target);
@@ -1199,6 +1700,37 @@ fn test_row(ui: &mut egui::Ui, slot: &TestSlot, label: &str, run: impl FnOnce() 
             None => {}
         }
     });
+}
+
+fn format_size(mb: u64) -> String {
+    if mb >= 1024 { format!("{:.1} GB", mb as f64 / 1024.0).replace('.', ",") } else { format!("{mb} MB") }
+}
+
+/// Carrega em segundo plano os modelos locais em uso (para o 1º ditado não esperar).
+pub fn preload_local(s: Settings, ctx: egui::Context, force: bool) {
+    if !force && !s.preload_local {
+        return;
+    }
+    let lm = crate::local::manager();
+    if s.asr_provider == AsrProvider::Local && lm.model_installed(s.local_whisper()) {
+        let (m, cpu, c) = (s.local_whisper(), s.whisper_force_cpu, ctx.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = lm.ensure_whisper(m, cpu) {
+                log::error!("pré-carregar whisper: {e:#}");
+            }
+            c.request_repaint();
+        });
+    }
+    if s.llm_provider == LlmProvider::Local && lm.model_installed(s.local_llm()) {
+        let (m, c) = (s.local_llm(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = lm.ensure_llama(m) {
+                log::error!("pré-carregar llama: {e:#}");
+            }
+            c.request_repaint();
+        });
+    }
+    ctx.request_repaint();
 }
 
 fn fmt_num(n: i64) -> String {

@@ -299,9 +299,20 @@ fn stop_and_process(
                         InsertMethod::Paste => insert::paste(&text),
                         InsertMethod::Type => insert::type_text(&text),
                     };
+                    let fg = context::foreground();
+                    log::info!(
+                        "{} inserido ({} caracteres, {} ms de áudio) em {} — foco agora: {} \"{}\"",
+                        mode.id(),
+                        text.chars().count(),
+                        recording.duration_ms,
+                        if ctx.app.is_empty() { "?" } else { &ctx.app },
+                        fg.app,
+                        fg.title
+                    );
                     match ins {
                         Ok(()) => shared2.overlay.set(Phase::Success),
                         Err(e) => {
+                            log::error!("inserção: {e:#}");
                             shared2.overlay.set(Phase::Error);
                             shared2.update(|s| s.last_error = Some(format!("Inserção: {e:#}")));
                         }
@@ -311,7 +322,12 @@ fn stop_and_process(
                         s.history_gen += 1;
                     });
                 }
-                Ok(None) => shared2.overlay.set(Phase::Hidden),
+                Ok(None) => {
+                    shared2.overlay.set(Phase::Hidden);
+                    if mode == Mode::Command && ctx.selected.trim().is_empty() {
+                        shared2.update(|s| s.notice = Some("Modo comando: selecione o texto que deseja editar e tente de novo.".into()));
+                    }
+                }
                 Err(e) => {
                     log::error!("pipeline: {e:#}");
                     shared2.overlay.set(Phase::Error);
@@ -325,16 +341,17 @@ fn stop_and_process(
 }
 
 /// ASR → LLM → snippets → ajuste de espaçamento. Grava no histórico.
-fn run_pipeline(
-    shared: &Shared,
-    settings: &Settings,
-    wav: &[u8],
-    ctx: &AppContext,
-    mode: Mode,
-    duration_ms: i64,
-    cancel: &AtomicBool,
-) -> anyhow::Result<Option<String>> {
-    let t0 = Instant::now();
+/// Resultado do processamento de um áudio (sem efeitos colaterais).
+pub struct Processed {
+    pub raw: String,
+    pub text: String,
+    pub warning: Option<String>,
+    pub single_pass: bool,
+}
+
+/// Áudio → texto final: ASR → LLM → atalhos de texto → ajuste de espaçamento.
+/// Função pura (não insere nem grava histórico) para ser reutilizada nos testes.
+pub fn process(settings: &Settings, wav: &[u8], ctx: &AppContext, mode: Mode) -> anyhow::Result<Option<Processed>> {
     let language = (settings.language != "auto").then_some(settings.language.as_str());
     let style = settings.style_for(&ctx.app, &ctx.title);
     let mut warning = None;
@@ -351,7 +368,7 @@ fn run_pipeline(
     } else {
         let hint = prompts::asr_hint(settings, ctx);
         let raw = providers::transcribe(settings, &AsrInput { wav, language, prompt: &hint })?;
-        if raw.trim().is_empty() || cancel.load(Ordering::SeqCst) {
+        if raw.trim().is_empty() {
             return Ok(None);
         }
         let text = match (mode, settings.llm_provider) {
@@ -373,38 +390,70 @@ fn run_pipeline(
             }
             (Mode::Command, _) => {
                 let sys = prompts::command_system();
-                let user = prompts::command_user(settings, ctx, &raw);
-                prompts::clean_output(&providers::complete(settings, &sys, &user)?)
+                // Sem seleção, só seguimos se o comando pedir um texto novo ("escreva um e-mail…").
+                // Pedidos de edição sem texto não inserem nada (o app avisa o usuário).
+                let needs_selection = ctx.selected.trim().is_empty()
+                    && providers::complete(settings, prompts::command_kind_system(), &raw)
+                        .map(|k| k.to_uppercase().contains("EDIT"))
+                        .unwrap_or(false);
+                if needs_selection {
+                    String::new()
+                } else {
+                    let user = prompts::command_user(settings, ctx, &raw);
+                    let out = prompts::clean_output(&providers::complete(settings, &sys, &user)?);
+                    if out.contains("NO_SELECTION") { String::new() } else { out }
+                }
             }
         };
         (raw, text)
     };
 
-    if text.trim().is_empty() || cancel.load(Ordering::SeqCst) {
+    if text.trim().is_empty() {
         return Ok(None);
     }
     text = apply_snippets(&text, settings);
     if mode == Mode::Dictate && ctx.selected.is_empty() {
         text = fix_leading_space(&ctx.before, &text);
     }
+    Ok(Some(Processed { raw, text, warning, single_pass }))
+}
 
+/// Processa e grava no histórico.
+fn run_pipeline(
+    shared: &Shared,
+    settings: &Settings,
+    wav: &[u8],
+    ctx: &AppContext,
+    mode: Mode,
+    duration_ms: i64,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<String>> {
+    let t0 = Instant::now();
+    let Some(p) = process(settings, wav, ctx, mode)? else { return Ok(None) };
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
     let latency = t0.elapsed().as_millis() as i64;
-    let llm_label = if single_pass { "gemini (1 passo)".to_string() } else { format!("{:?}", settings.llm_provider) };
+    let llm_label = if p.single_pass {
+        "gemini (1 passo)".to_string()
+    } else {
+        format!("{:?}:{}", settings.llm_provider, settings.llm_model())
+    };
     shared.history.add(
         &ctx.app,
         &ctx.title,
         mode.id(),
-        &raw,
-        &text,
+        &p.raw,
+        &p.text,
         duration_ms,
         latency,
         &format!("{:?}:{}", settings.asr_provider, settings.asr_model()),
         &llm_label,
     );
-    if let Some(w) = warning {
+    if let Some(w) = p.warning {
         shared.update(|s| s.notice = Some(w));
     }
-    Ok(Some(text))
+    Ok(Some(p.text))
 }
 
 fn retry_last(shared: &Shared, last_audio: &Arc<Mutex<Option<LastAudio>>>, done_tx: &Sender<()>) {
