@@ -21,6 +21,7 @@ use crate::overlay::{Overlay, Phase};
 use crate::prompts;
 use crate::providers::{self, AsrInput};
 use crate::settings::{AsrProvider, InsertMethod, LlmProvider, Settings, data_dir};
+use crate::stream::{LiveSession, PendingStream};
 use crate::textfix;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,6 +67,8 @@ struct Rec {
     locked: bool,
     started: Instant,
     ctx: JoinHandle<AppContext>,
+    /// Transcrição durante a fala (quando ativada).
+    live: Option<LiveSession>,
 }
 
 enum State {
@@ -211,18 +214,17 @@ fn set_recording_overlay(shared: &Shared, rec: &Rec) {
 }
 
 fn start(shared: &Shared, mode: Mode) -> State {
-    let (mic, use_ctx) = {
-        let s = shared.settings.read();
-        (s.microphone.clone(), s.use_context)
-    };
-    if let Err(e) = shared.audio.begin(mic) {
+    let settings = shared.settings.read().clone();
+    if let Err(e) = shared.audio.begin(settings.microphone.clone()) {
         shared.overlay.set(Phase::Error);
         shared.update(|s| s.last_error = Some(format!("Microfone: {e:#}")));
         return State::Idle;
     }
     hotkey::set_recording(true);
+    let use_ctx = settings.use_context;
     let ctx = std::thread::spawn(move || context::capture(use_ctx, Duration::from_millis(700)));
-    let rec = Rec { mode, locked: false, started: Instant::now(), ctx };
+    let live = LiveSession::start(&settings, shared.audio.tap());
+    let rec = Rec { mode, locked: false, started: Instant::now(), ctx, live };
     set_recording_overlay(shared, &rec);
     shared.update(|s| {
         s.phase = UiPhase::Recording;
@@ -245,11 +247,13 @@ fn cancel(shared: &Shared, notice: &str) -> State {
 
 fn stop_and_process(
     shared: &Shared,
-    rec: Rec,
+    mut rec: Rec,
     done_tx: &Sender<()>,
     last_audio: &Arc<Mutex<Option<LastAudio>>>,
 ) -> State {
     hotkey::set_recording(false);
+    // O streaming lê o buffer do microfone, então para antes de `end` esvaziá-lo.
+    let live = rec.live.take().and_then(LiveSession::stop);
     let recording = shared.audio.end();
     let Some(recording) = recording.filter(|r| r.duration_ms >= 300) else {
         shared.overlay.set(Phase::Hidden);
@@ -292,7 +296,7 @@ fn stop_and_process(
             mode,
             duration_ms: recording.duration_ms,
         });
-        let result = run_pipeline(&shared2, &settings, &wav, &ctx, mode, recording.duration_ms, &flag);
+        let result = run_pipeline(&shared2, &settings, &wav, &ctx, mode, recording.duration_ms, &flag, live);
         if !flag.load(Ordering::SeqCst) {
             match result {
                 Ok(Some(text)) => {
@@ -348,16 +352,31 @@ pub struct Processed {
     pub text: String,
     pub warning: Option<String>,
     pub single_pass: bool,
+    /// Quem transcreveu (para o histórico).
+    pub asr_label: String,
 }
 
 /// Áudio → texto final: ASR → LLM → atalhos de texto → ajuste de espaçamento.
 /// Função pura (não insere nem grava histórico) para ser reutilizada nos testes.
-pub fn process(settings: &Settings, wav: &[u8], ctx: &AppContext, mode: Mode) -> anyhow::Result<Option<Processed>> {
+/// `live` é a transcrição feita durante a fala; se falhar, o áudio completo é transcrito aqui.
+pub fn process(
+    settings: &Settings,
+    wav: &[u8],
+    ctx: &AppContext,
+    mode: Mode,
+    live: Option<PendingStream>,
+) -> anyhow::Result<Option<Processed>> {
     let language = (settings.language != "auto").then_some(settings.language.as_str());
     let style = settings.style_for(&ctx.app, &ctx.title);
     let mut warning = None;
+    let mut asr_label = format!("{:?}:{}", settings.asr_provider, settings.asr_model());
+    let streamed = live.and_then(|l| {
+        let label = l.label.clone();
+        l.finish().ok().map(|text| (label, text))
+    });
 
-    let single_pass = mode == Mode::Dictate
+    let single_pass = streamed.is_none()
+        && mode == Mode::Dictate
         && settings.asr_provider == AsrProvider::Gemini
         && settings.llm_provider == LlmProvider::Gemini;
 
@@ -365,10 +384,19 @@ pub fn process(settings: &Settings, wav: &[u8], ctx: &AppContext, mode: Mode) ->
         let sys = prompts::gemini_single_pass_system(settings, style);
         let user = prompts::gemini_single_pass_user(settings, ctx);
         let out = prompts::clean_output(&providers::gemini_audio(settings, wav, &sys, &user)?);
+        asr_label = format!("Gemini (1 passo):{}", settings.asr_model());
         (out.clone(), out)
     } else {
-        let hint = prompts::asr_hint(settings, ctx);
-        let raw = providers::transcribe(settings, &AsrInput { wav, language, prompt: &hint })?;
+        let raw = match streamed {
+            Some((label, text)) => {
+                asr_label = label;
+                text
+            }
+            None => {
+                let hint = prompts::asr_hint(settings, ctx);
+                providers::transcribe(settings, &AsrInput { wav, language, prompt: &hint })?
+            }
+        };
         if raw.trim().is_empty() {
             return Ok(None);
         }
@@ -419,10 +447,11 @@ pub fn process(settings: &Settings, wav: &[u8], ctx: &AppContext, mode: Mode) ->
     if mode == Mode::Dictate && ctx.selected.is_empty() {
         text = fix_leading_space(&ctx.before, &text);
     }
-    Ok(Some(Processed { raw, text, warning, single_pass }))
+    Ok(Some(Processed { raw, text, warning, single_pass, asr_label }))
 }
 
 /// Processa e grava no histórico.
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     shared: &Shared,
     settings: &Settings,
@@ -431,9 +460,10 @@ fn run_pipeline(
     mode: Mode,
     duration_ms: i64,
     cancel: &AtomicBool,
+    live: Option<PendingStream>,
 ) -> anyhow::Result<Option<String>> {
     let t0 = Instant::now();
-    let Some(p) = process(settings, wav, ctx, mode)? else { return Ok(None) };
+    let Some(p) = process(settings, wav, ctx, mode, live)? else { return Ok(None) };
     if cancel.load(Ordering::SeqCst) {
         return Ok(None);
     }
@@ -451,7 +481,7 @@ fn run_pipeline(
         &p.text,
         duration_ms,
         latency,
-        &format!("{:?}:{}", settings.asr_provider, settings.asr_model()),
+        &p.asr_label,
         &llm_label,
     );
     if let Some(w) = p.warning {
@@ -473,7 +503,7 @@ fn retry_last(shared: &Shared, last_audio: &Arc<Mutex<Option<LastAudio>>>, done_
         let (wav, ctx, mode, duration) = last;
         let settings = shared2.settings.read().clone();
         let flag = AtomicBool::new(false);
-        match run_pipeline(&shared2, &settings, &wav, &ctx, mode, duration, &flag) {
+        match run_pipeline(&shared2, &settings, &wav, &ctx, mode, duration, &flag, None) {
             Ok(Some(text)) => {
                 let _ = insert::set_text(&text);
                 shared2.update(|s| {

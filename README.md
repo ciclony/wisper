@@ -18,6 +18,8 @@ Feito 100% em **Rust**, sem Electron:
 
 - **IA local, offline e grátis**: Whisper (whisper.cpp) + Gemma 4 (llama.cpp) na sua GPU, baixados e configurados com um clique. Menos de 1 s por ditado numa GPU moderna.
 - **Entrar com ChatGPT**: use o plano Plus/Pro para formatar e no modo comando, sem chave de API.
+- **Transcrição enquanto você fala**: o áudio vai para a IA durante a fala (Gemini Live, OpenAI Realtime ou trechos a cada pausa), e o texto fica pronto menos de meio segundo depois de soltar a tecla.
+- **Compressão Opus**: o áudio enviado à nuvem é ~12x menor que em WAV.
 - **Atalho global**, inclusive só com modificadores:
   - Ctrl+Win segurado = *push-to-talk*;
   - toque rápido ou Espaço = **mãos-livres**;
@@ -58,6 +60,29 @@ Medido numa RTX 5070 Ti (16 GB), com 16 s de fala em português:
 | Gemini Flash (nuvem, raciocínio "low") | ~5 s |
 | Whisper Turbo no processador (sem GPU), só transcrição | ~14 s |
 
+## Transcrição durante a fala e compressão
+
+Como nos dois apps analisados, o áudio sai do computador **enquanto você fala**, e não só ao soltar a tecla. O Wisper escolhe o caminho pelo provedor de voz:
+
+| Provedor de voz | Como o áudio vai | O que sobra ao soltar a tecla |
+|---|---|---|
+| Google Gemini | WebSocket do **Gemini Live** com o modelo `gemini-3.5-transcribe-live` (PCM 16 kHz em blocos de 100 ms, modo SMART, dicionário como vocabulário) | ~0,45 s até o texto transcrito |
+| OpenAI | WebSocket do **Realtime** em sessão de transcrição (`gpt-live-transcribe`, PCM 24 kHz) | a transcrição do último bloco |
+| Whisper local, Groq, servidor compatível | **Trechos nas pausas**: um detector de voz corta o áudio em pausas de 0,5 s (trechos de 6 a 25 s), e cada trecho é transcrito enquanto você continua falando | só o último trecho |
+
+- Se o streaming falhar (rede, cota, servidor), o ditado não se perde: o app transcreve a gravação completa do jeito normal.
+- Trechos sem voz não são enviados, o que evita que o Whisper "invente" texto no silêncio.
+- **Opus**: nos envios de arquivo para a nuvem (OpenAI, Groq e Gemini), o áudio vai em Ogg Opus a 24 kbit/s. A [libopus](https://opus-codec.org) 1.5.2 oficial está em `third_party/opus` e é compilada pelo `build.rs` com o compilador C do próprio Rust, sem CMake. Se o servidor recusar o formato, o app reenvia em WAV. A IA local sempre recebe o áudio original.
+- As duas opções ficam em **Configurações → Voz e idioma** e vêm ligadas.
+
+Medido com a fala de 16 s (Gemini) e uma de 64 s (local), contando a partir do momento em que a tecla é solta:
+
+| Configuração | Sem streaming | Com streaming |
+|---|---|---|
+| Gemini (voz) + Gemini Flash-Lite (texto), 16 s | 2,2–3,8 s (chamada única) | **1,3–1,5 s** (texto transcrito em 0,44 s) |
+| Whisper local + Gemma 12B, 64 s | 2,6 s | **1,65–1,9 s** (texto transcrito em 0–0,14 s) |
+| Opus, 64 s de áudio | WAV 2.006 KB | **151 KB** (~0,4 s para comprimir) |
+
 ## Provedores de IA e contas
 
 São duas etapas independentes, configuradas em **Contas e IA**:
@@ -67,7 +92,7 @@ São duas etapas independentes, configuradas em **Contas e IA**:
 | Voz → texto | **Whisper local**, Google Gemini, OpenAI (`gpt-4o-transcribe`, `whisper-1`), Groq (Whisper), servidor compatível com a API da OpenAI |
 | Texto → texto final | **llama.cpp local**, **ChatGPT (sua assinatura)**, Anthropic Claude, OpenAI, Google Gemini, Groq, Ollama, servidor compatível, ou nenhum |
 
-Com Gemini nas duas etapas, o áudio é transcrito e formatado **numa única chamada**. O app pede raciocínio "low" automaticamente aos modelos Flash 3.x.
+Com Gemini nas duas etapas e o streaming desligado, o áudio é transcrito e formatado **numa única chamada**. O app pede raciocínio "low" automaticamente aos modelos Flash 3.x.
 
 ### Entrar com ChatGPT (Plus/Pro)
 
@@ -104,7 +129,9 @@ cargo build --release
 main.rs        instância única, bandeja, inicialização
 engine.rs      máquina de estados: Ocioso → Gravando → Processando → Inserção
 hotkey.rs      hook WH_KEYBOARD_LL em thread própria (mascara o Win, ignora o AltGr "fantasma")
-audio.rs       cpal/WASAPI → mono → 16 kHz PCM16/WAV; thread dedicada com timeout e auto-recuperação
+audio.rs       cpal/WASAPI → mono → 16 kHz PCM16/WAV; thread dedicada com timeout e auto-recuperação; leitura ao vivo
+stream.rs      transcrição durante a fala: Gemini Live e OpenAI Realtime (WebSocket) ou trechos nas pausas
+opus.rs        libopus (third_party/opus, compilada pelo build.rs) + empacotamento Ogg Opus
 context.rs     app/título via Win32 + texto ao redor/seleção via UI Automation (COM)
 providers.rs   OpenAI/Groq/compatíveis (multipart + chat), Gemini (multimodal), Claude (Messages API)
 local.rs       IA local: catálogo, downloads com progresso, whisper-server/llama-server num Job Object
@@ -125,7 +152,7 @@ selftest.rs    autotestes de desenvolvimento
 |---|---|
 | Hook de teclado fora da thread de UI (processo filho / helper nativo) | Thread dedicada com loop de mensagens próprio |
 | Ctrl+Win com o Win mascarado; toque = mãos-livres | Igual, mais Espaço para travar e Esc para cancelar |
-| Áudio 16 kHz mono, sem AEC/NS/AGC | Igual (WAV PCM16; Opus fica no roteiro) |
+| Áudio 16 kHz mono, sem AEC/NS/AGC, enviado durante a fala | Igual: PCM em tempo real por WebSocket ou trechos nas pausas; arquivos em Ogg Opus |
 | Duas etapas: ASR → LLM de formatação | Igual, mas com **qualquer** provedor, inclusive local |
 | Contexto via UI Automation, campos de senha ignorados | Igual, com chave para desligar |
 | Clipboard + Ctrl+V + restauração | Restaura **todos** os formatos e não polui o histórico Win+V |
@@ -135,11 +162,14 @@ selftest.rs    autotestes de desenvolvimento
 ## Testes
 
 ```powershell
-cargo test                                            # unidades: atalhos (validação/captura), snippets, espaçamento, acabamento do texto
+cargo test                                            # unidades: atalhos, snippets, espaçamento, acabamento do texto, Opus, reamostragem, detector de voz
 .\target\debug\wisper.exe --selftest keys mic overlay
 .\target\debug\wisper.exe --selftest local            # sobe whisper-server + llama-server na GPU
 .\target\debug\wisper.exe --selftest real asr=Local llm=Local tools\audio\ditado.wav tools\audio\lista.wav tools\audio\comando.wav
-.\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados
+.\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados (fala simulada em tempo real; "nostream" e "wav" desligam streaming e Opus)
+.\target\debug\wisper.exe --selftest realtime-mock    # cliente do OpenAI Realtime contra um servidor simulado
+.\target\debug\wisper.exe --selftest opus tools\audio\ditado.wav  # tamanho e tempo da compressão
+.\target\debug\wisper.exe --selftest live-lab model=gemini-3.5-transcribe-live tools\audio\ditado.wav  # mensagens cruas do Gemini Live
 .\target\debug\wisper.exe --selftest chatgpt-flow     # callback OAuth simulado (use WISPER_NO_BROWSER=1)
 .\target\debug\wisper.exe --selftest history n=20 out=replay.txt   # refaz a formatação das últimas transcrições reais
 .\target\debug\wisper.exe --selftest autostart mic-each hook
@@ -149,7 +179,7 @@ cargo test                                            # unidades: atalhos (valid
 - Para a interface: `tools/simkeys.ps1` (teclas marcadas, aceitas pelo hook só em debug), `tools/textbox.ps1`, `tools/shot.ps1` e `tools/mock_ai.py`.
 - Variáveis de debug:
   - `WISPER_DATA_DIR`: outra pasta de dados;
-  - `WISPER_TEST_AUDIO=arquivo.wav`: injeta a fala sem abrir o microfone;
+  - `WISPER_TEST_AUDIO=arquivo.wav`: injeta a fala em tempo real, sem abrir o microfone;
   - `WISPER_TEST_TONE=1`: injeta um tom sintético;
   - `WISPER_NO_BROWSER=1`: não abre o navegador no login.
 
@@ -160,6 +190,7 @@ Verificado de ponta a ponta no app real:
 - Downloads com ativação automática.
 - Modo CPU.
 - Gemini real.
+- Streaming com o Gemini Live: atalho segurado, fala injetada em tempo real e texto colado ~1 s depois de soltar a tecla.
 - OAuth do ChatGPT até a troca de código.
 - Iniciar com o Windows.
 - Atalhos de texto.
@@ -167,8 +198,9 @@ Verificado de ponta a ponta no app real:
 
 ## Limitações conhecidas e próximos passos
 
-- **Envio de áudio por *streaming* durante a fala** (WebSocket/Realtime da OpenAI, Gemini Live), para resposta quase instantânea ao soltar a tecla, como os dois apps fazem. Hoje o envio acontece ao soltar.
-- **Compressão Opus** (cerca de 10x menos banda que WAV).
+- **OpenAI Realtime**: implementado segundo a documentação e testado contra um servidor simulado (protocolo, 24 kHz, erros), mas ainda não contra a OpenAI de verdade, por falta de uma chave.
+- **Opus sem SIMD**: a libopus é compilada em C puro (~6 ms por segundo de áudio). Com o streaming ligado isso quase não aparece; os trechos são comprimidos durante a fala.
+- **Texto parcial na tela**: o Gemini Live já manda o texto provisório enquanto você fala, mas a barra flutuante ainda não o mostra.
 - **Aprender com as correções**: observar o campo após colar e sugerir palavras para o dicionário.
 - **Fallback entre provedores**: se um passar do tempo limite, tentar outro, em "corrida".
 - **Esc durante o processamento**: hoje não interrompe; só cancela a gravação.

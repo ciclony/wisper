@@ -292,6 +292,46 @@ pub fn run(args: &[String]) -> i32 {
         ok &= real_providers(args);
     }
 
+    if args.iter().any(|a| a == "live-lab") {
+        live_lab(args);
+    }
+
+    if args.iter().any(|a| a == "opus") {
+        for path in args.iter().filter(|a| a.ends_with(".wav")) {
+            let samples = crate::audio::read_wav_16k(std::path::Path::new(path)).unwrap_or_default();
+            let wav = crate::audio::Recording { duration_ms: 0, peak: 1.0, samples: samples.clone() }.to_wav();
+            let t0 = std::time::Instant::now();
+            ok &= step(
+                &format!("Opus ({})", crate::opus::version()),
+                crate::opus::encode_ogg(&samples).map(|ogg| {
+                    format!(
+                        "{:.1}s de áudio: WAV {} KB → Opus {} KB ({:.0}x menor) em {} ms",
+                        samples.len() as f64 / 16_000.0,
+                        wav.len() / 1024,
+                        ogg.len() / 1024,
+                        wav.len() as f64 / ogg.len() as f64,
+                        t0.elapsed().as_millis()
+                    )
+                }),
+            );
+        }
+    }
+
+    if args.iter().any(|a| a == "opus-levels") {
+        for path in args.iter().filter(|a| a.ends_with(".wav")) {
+            let samples = crate::audio::read_wav_16k(std::path::Path::new(path)).unwrap_or_default();
+            for c in [0, 3, 5, 8, 10] {
+                let t0 = std::time::Instant::now();
+                let ogg = crate::opus::encode_ogg_with(&samples, c).unwrap();
+                println!("       complexidade {c:2}: {} KB em {} ms", ogg.len() / 1024, t0.elapsed().as_millis());
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "realtime-mock") {
+        ok &= realtime_mock();
+    }
+
     if args.iter().any(|a| a == "history") {
         ok &= replay_history(args);
     }
@@ -310,6 +350,12 @@ fn real_providers(args: &[String]) -> bool {
         }
         if a == "cpu" {
             s.whisper_force_cpu = true;
+        }
+        if a == "wav" {
+            s.compress_audio = false;
+        }
+        if a == "nostream" {
+            s.stream_audio = false;
         }
         if let Some(v) = a.strip_prefix("asrurl=") {
             s.custom_asr_url = v.into();
@@ -355,14 +401,27 @@ fn real_providers(args: &[String]) -> bool {
         } else {
             (Mode::Dictate, crate::context::AppContext { app: "slack".into(), title: "#planejamento".into(), ..Default::default() })
         };
+        // Streaming: fala simulada em tempo real (blocos de 100 ms); o tempo conta do fim da fala.
+        let live = crate::stream::open(&s).map(|(mut stream, label)| {
+            let start = std::time::Instant::now();
+            for (i, chunk) in rec.samples.chunks(1600).enumerate() {
+                stream.push(chunk);
+                let next = std::time::Duration::from_millis(100 * (i as u64 + 1));
+                if let Some(wait) = next.checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            crate::stream::PendingStream::new(stream, label)
+        });
         let t0 = std::time::Instant::now();
-        let r = process(&s, &wav, &ctx, mode).map(|p| match p {
+        let r = process(&s, &wav, &ctx, mode, live).map(|p| match p {
             Some(p) => format!(
-                "{:.1}s de áudio em {:.2}s
+                "{:.1}s de áudio; texto final {:.2}s depois do fim da fala ({})
          bruto: {}
          final: {}{}",
                 rec.duration_ms as f64 / 1000.0,
                 t0.elapsed().as_secs_f64(),
+                p.asr_label,
                 p.raw,
                 p.text,
                 p.warning.map(|w| format!("
@@ -569,5 +628,274 @@ AGORA: {new}
     }
     std::fs::write(out_path, report).expect("gravar relatório");
     println!("       relatório em {out_path}");
+    ok
+}
+
+/// Experimento com o Gemini Live: lista modelos e registra cada mensagem do servidor.
+fn live_lab(args: &[String]) {
+    use std::time::Instant;
+    use tungstenite::Message;
+    let s = Settings::load();
+    let key = s.secret("gemini").expect("sem chave gemini");
+    let v: serde_json::Value = reqwest::blocking::Client::new()
+        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=300")
+        .header("x-goog-api-key", &key)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    for m in v["models"].as_array().unwrap() {
+        let methods = m["supportedGenerationMethods"].to_string();
+        if methods.contains("bidi") {
+            println!("  {} {}", m["name"].as_str().unwrap_or(""), methods);
+        }
+    }
+    let Some(model) = args.iter().find_map(|a| a.strip_prefix("model=")) else {
+        return;
+    };
+    let wav_path = args.iter().find(|a| a.ends_with(".wav")).expect("wav");
+    let samples = crate::audio::read_wav_16k(std::path::Path::new(wav_path)).unwrap();
+    let manual = !args.iter().any(|a| a == "auto");
+    let url = format!(
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}"
+    );
+    let t0 = Instant::now();
+    let (mut ws, _) = tungstenite::connect(url.as_str()).expect("conectar");
+    println!("  conectado em {:.2}s", t0.elapsed().as_secs_f64());
+    let mode = args
+        .iter()
+        .find_map(|a| a.strip_prefix("mode="))
+        .unwrap_or("VERBATIM");
+    let mut setup = serde_json::json!({"setup": {
+        "model": format!("models/{model}"),
+        "generationConfig": {"responseModalities": ["TEXT"]},
+        "inputAudioTranscription": {"languageCodes": ["pt-BR"], "mode": mode, "customVocabulary": ["Wisper", "Gemini"]},
+    }});
+    if manual {
+        setup["setup"]["realtimeInputConfig"] =
+            serde_json::json!({"automaticActivityDetection": {"disabled": true}});
+    }
+    ws.send(Message::text(setup.to_string())).unwrap();
+    let show = |m: &Message, t: f64| {
+        let txt = match m {
+            Message::Text(t) => t.to_string(),
+            Message::Binary(b) => String::from_utf8_lossy(b).to_string(),
+            other => format!("{other:?}"),
+        };
+        let mut v: serde_json::Value =
+            serde_json::from_str(&txt).unwrap_or(serde_json::Value::String(txt.clone()));
+        if let Some(parts) = v.pointer_mut("/serverContent/modelTurn/parts") {
+            *parts = serde_json::Value::String("<áudio>".into());
+        }
+        println!(
+            "  [{t:6.2}s] {}",
+            v.to_string().chars().take(400).collect::<String>()
+        );
+    };
+    let first = ws.read().unwrap();
+    show(&first, t0.elapsed().as_secs_f64());
+    if let tungstenite::stream::MaybeTlsStream::NativeTls(t) = ws.get_mut() {
+        t.get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(5)))
+            .ok();
+    }
+    if manual {
+        ws.send(Message::text(r#"{"realtimeInput":{"activityStart":{}}}"#))
+            .unwrap();
+    }
+    let b64 = |c: &[f32]| {
+        let pcm: Vec<u8> = c
+            .iter()
+            .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+            .collect();
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pcm)
+    };
+    let start = Instant::now();
+    for (i, chunk) in samples.chunks(1600).enumerate() {
+        let msg = serde_json::json!({"realtimeInput": {"audio": {"data": b64(chunk), "mimeType": "audio/pcm;rate=16000"}}});
+        ws.send(Message::text(msg.to_string())).unwrap();
+        // ritmo de tempo real: 100 ms por bloco
+        while start.elapsed() < std::time::Duration::from_millis(100 * (i as u64 + 1)) {
+            if let Ok(m) = ws.read() {
+                show(&m, t0.elapsed().as_secs_f64());
+            }
+        }
+    }
+    let end = t0.elapsed().as_secs_f64();
+    println!("  fim do áudio em {end:.2}s");
+    if manual {
+        ws.send(Message::text(r#"{"realtimeInput":{"activityEnd":{}}}"#))
+            .unwrap();
+    } else {
+        ws.send(Message::text(
+            r#"{"realtimeInput":{"audioStreamEnd":true}}"#,
+        ))
+        .unwrap();
+    }
+    let until = Instant::now();
+    while until.elapsed() < std::time::Duration::from_secs(8) {
+        match ws.read() {
+            Ok(m) => show(&m, t0.elapsed().as_secs_f64()),
+            Err(tungstenite::Error::Io(_)) => {}
+            Err(e) => {
+                println!("  erro: {e}");
+                break;
+            }
+        }
+    }
+}
+
+/// Servidor falso do OpenAI Realtime (sessão de transcrição), seguindo o protocolo documentado.
+/// Confere autenticação, configuração e o áudio recebido; responde com o total de áudio ouvido.
+fn realtime_mock() -> bool {
+    use std::net::TcpListener;
+    use tungstenite::Message;
+    use tungstenite::handshake::server::{Request, Response};
+
+    fn serve(listener: TcpListener, fail: bool) -> std::thread::JoinHandle<anyhow::Result<String>> {
+        std::thread::spawn(move || -> anyhow::Result<String> {
+            let (tcp, _) = listener.accept()?;
+            let seen = std::sync::Arc::new(parking_lot::Mutex::new((String::new(), String::new())));
+            let seen2 = seen.clone();
+            let mut ws = tungstenite::accept_hdr(tcp, move |req: &Request, resp: Response| {
+                let auth = req
+                    .headers()
+                    .get("Authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *seen2.lock() = (auth, req.uri().to_string());
+                Ok(resp)
+            })?;
+            let (auth, uri) = seen.lock().clone();
+            anyhow::ensure!(
+                auth == "Bearer sk-teste",
+                "cabeçalho Authorization incorreto: {auth:?}"
+            );
+            anyhow::ensure!(
+                uri.contains("intent=transcription"),
+                "URL sem intent=transcription: {uri}"
+            );
+            let mut bytes = 0usize;
+            let mut configured = false;
+            loop {
+                let msg = ws.read()?;
+                let Message::Text(t) = msg else { continue };
+                let v: serde_json::Value = serde_json::from_str(t.as_str())?;
+                match v["type"].as_str().unwrap_or("") {
+                    "session.update" => {
+                        let sess = &v["session"];
+                        anyhow::ensure!(
+                            sess["type"] == "transcription",
+                            "session.type: {}",
+                            sess["type"]
+                        );
+                        let input = &sess["audio"]["input"];
+                        anyhow::ensure!(
+                            input["format"]["type"] == "audio/pcm"
+                                && input["format"]["rate"] == 24000,
+                            "formato: {}",
+                            input["format"]
+                        );
+                        anyhow::ensure!(
+                            input["transcription"]["model"] == crate::stream::OPENAI_REALTIME_MODEL,
+                            "modelo"
+                        );
+                        anyhow::ensure!(
+                            input.get("turn_detection").is_some_and(|t| t.is_null()),
+                            "turn_detection deveria ser null"
+                        );
+                        configured = true;
+                        ws.send(Message::text(r#"{"type":"session.updated"}"#))?;
+                    }
+                    "input_audio_buffer.append" => {
+                        anyhow::ensure!(configured, "áudio antes da configuração");
+                        let b = base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            v["audio"].as_str().unwrap_or(""),
+                        )?;
+                        bytes += b.len();
+                    }
+                    "input_audio_buffer.commit" => {
+                        if fail {
+                            ws.send(Message::text(
+                                r#"{"type":"error","error":{"message":"falha simulada"}}"#,
+                            ))?;
+                        } else {
+                            let secs = bytes as f64 / 2.0 / 24_000.0;
+                            let item = r#""item_id":"item_1","content_index":0"#;
+                            ws.send(Message::text(format!(r#"{{"type":"conversation.item.input_audio_transcription.delta",{item},"delta":"recebi "}}"#)))?;
+                            ws.send(Message::text(format!(
+                                r#"{{"type":"conversation.item.input_audio_transcription.completed",{item},"transcript":"recebi {secs:.1} segundos"}}"#
+                            )))?;
+                        }
+                        // O cliente fecha depois da resposta.
+                        let _ = ws.read();
+                        return Ok(format!("{secs:.1}", secs = bytes as f64 / 2.0 / 24_000.0));
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    if !cfg!(debug_assertions) {
+        // O endereço do servidor simulado só é aceito em builds de debug.
+        println!("[SKIP] OpenAI Realtime (simulado): rode com o build de debug");
+        return true;
+    }
+    let mut ok = true;
+    for fail in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // SAFETY: autoteste de uma thread só neste ponto; a variável é lida pelo cliente abaixo.
+        unsafe {
+            std::env::set_var(
+                "WISPER_OPENAI_REALTIME_URL",
+                format!("ws://127.0.0.1:{port}/v1/realtime?intent=transcription"),
+            )
+        };
+        let server = serve(listener, fail);
+        let mut s = Settings::default();
+        s.asr_provider = crate::settings::AsrProvider::OpenAI;
+        s.set_secret("openai", "sk-teste");
+        s.stream_audio = true;
+        let (mut stream, label) = crate::stream::open(&s).expect("streaming OpenAI");
+        // 3 s de "fala" em blocos de 100 ms, sem esperar o tempo real.
+        let samples: Vec<f32> = (0..48_000).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        for c in samples.chunks(1600) {
+            stream.push(c);
+        }
+        let t0 = std::time::Instant::now();
+        let result = crate::stream::PendingStream::new(stream, label).finish();
+        let served = server.join().unwrap();
+        if fail {
+            ok &= step(
+                "OpenAI Realtime (simulado): erro do servidor vira fallback",
+                match result {
+                    Err(e) if format!("{e:#}").contains("falha simulada") => {
+                        Ok(format!("erro propagado: {e:#}"))
+                    }
+                    other => Err(anyhow::anyhow!("esperava erro, veio {other:?}")),
+                },
+            );
+        } else {
+            ok &= step(
+                "OpenAI Realtime (simulado): transcrição",
+                served.and_then(|secs| {
+                    let text = result?;
+                    anyhow::ensure!(
+                        text == format!("recebi {secs} segundos"),
+                        "texto inesperado: {text}"
+                    );
+                    anyhow::ensure!(
+                        secs == "3.0",
+                        "áudio a 24 kHz deveria somar 3,0 s, somou {secs}"
+                    );
+                    Ok(format!("\"{text}\" em {} ms", t0.elapsed().as_millis()))
+                }),
+            );
+        }
+    }
     ok
 }

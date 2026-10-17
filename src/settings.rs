@@ -250,6 +250,10 @@ pub struct Settings {
     pub whisper_force_cpu: bool,
     /// Carregar os modelos locais ao abrir o app (primeiro ditado sem espera).
     pub preload_local: bool,
+    /// Transcrever durante a fala (WebSocket em tempo real ou trechos nas pausas).
+    pub stream_audio: bool,
+    /// Enviar o áudio à nuvem em Ogg Opus em vez de WAV.
+    pub compress_audio: bool,
 
     /// Identificador opaco desta máquina para o "Sign in with ChatGPT" (urn:uuid:...).
     pub chatgpt_host_id: String,
@@ -310,6 +314,8 @@ impl Default for Settings {
             local_llm_model: String::new(),
             whisper_force_cpu: false,
             preload_local: true,
+            stream_audio: true,
+            compress_audio: true,
             chatgpt_host_id: String::new(),
             chatgpt_model: String::new(),
             chatgpt_client_id: String::new(),

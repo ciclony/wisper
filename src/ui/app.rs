@@ -1607,6 +1607,25 @@ impl WisperApp {
             if method != s.insert_method {
                 self.edit(&ctx, |x| x.insert_method = method);
             }
+            let mut stream = s.stream_audio;
+            setting_row(
+                ui,
+                "Transcrever enquanto você fala",
+                "O áudio vai para a IA durante a fala (Gemini Live, OpenAI Realtime ou trechos a cada pausa), e o texto fica pronto quase no instante em que você solta a tecla.",
+                |ui| {
+                    toggle(ui, &mut stream);
+                },
+            );
+            if stream != s.stream_audio {
+                self.edit(&ctx, |x| x.stream_audio = stream);
+            }
+            let mut compress = s.compress_audio;
+            setting_row(ui, "Comprimir o áudio (Opus)", "Envia cerca de 10 vezes menos dados para a nuvem. A IA local sempre recebe o áudio original.", |ui| {
+                toggle(ui, &mut compress);
+            });
+            if compress != s.compress_audio {
+                self.edit(&ctx, |x| x.compress_audio = compress);
+            }
         });
         ui.add_space(12.0);
 

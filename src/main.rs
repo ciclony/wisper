@@ -12,11 +12,13 @@ mod hotkey;
 mod insert;
 mod keys;
 mod local;
+mod opus;
 mod overlay;
 mod prompts;
 mod providers;
 mod selftest;
 mod settings;
+mod stream;
 mod textfix;
 mod ui;
 
@@ -55,6 +57,21 @@ impl log::Log for FileLogger {
     fn flush(&self) {}
 }
 
+/// Nos autotestes o log vai para o terminal, sem misturar com o wisper.log do usuário.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info && m.target().starts_with("wisper")
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("       log [{}] {}", r.level(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn init_logging() {
     let path = settings::data_dir().join("wisper.log");
     if std::fs::metadata(&path).map(|m| m.len() > 2_000_000).unwrap_or(false) {
@@ -68,6 +85,10 @@ fn init_logging() {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.starts_with("--selftest")) {
+        let _ = log::set_logger(&StderrLogger);
+        log::set_max_level(log::LevelFilter::Info);
+    }
     if args.first().map(String::as_str) == Some("--selftest") {
         std::process::exit(selftest::run(&args[1..]));
     }

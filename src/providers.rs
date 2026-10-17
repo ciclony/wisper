@@ -93,15 +93,59 @@ pub fn transcribe(settings: &Settings, input: &AsrInput) -> anyhow::Result<Strin
     }
 }
 
+/// Áudio no formato de envio: Ogg Opus para a nuvem (se ativado) ou o WAV original.
+struct Upload {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    file_name: &'static str,
+    opus: bool,
+}
+
+fn upload(settings: &Settings, wav: &[u8], cloud: bool) -> Upload {
+    let original = || Upload { bytes: wav.to_vec(), mime: "audio/wav", file_name: "audio.wav", opus: false };
+    if !(cloud && settings.compress_audio) {
+        return original();
+    }
+    let t0 = std::time::Instant::now();
+    match crate::audio::wav_bytes_16k(wav).and_then(|s| crate::opus::encode_ogg(&s)) {
+        Ok(bytes) => {
+            log::info!(
+                "áudio comprimido: {} KB WAV → {} KB Opus em {} ms",
+                wav.len() / 1024,
+                bytes.len() / 1024,
+                t0.elapsed().as_millis()
+            );
+            Upload { bytes, mime: "audio/ogg", file_name: "audio.ogg", opus: true }
+        }
+        Err(e) => {
+            log::warn!("compressão Opus falhou, enviando WAV: {e:#}");
+            original()
+        }
+    }
+}
+
 fn openai_transcribe(settings: &Settings, input: &AsrInput) -> anyhow::Result<String> {
+    let cloud = matches!(settings.asr_provider, AsrProvider::OpenAI | AsrProvider::Groq);
+    let audio = upload(settings, input.wav, cloud);
+    match openai_transcribe_with(settings, input, &audio) {
+        // Servidor que não entende Ogg Opus: tenta de novo com o WAV original.
+        Err(e) if audio.opus && e.to_string().contains("400") => {
+            log::warn!("{} recusou o Opus ({e:#}); reenviando em WAV", settings.asr_provider.label());
+            openai_transcribe_with(settings, input, &upload(settings, input.wav, false))
+        }
+        other => other,
+    }
+}
+
+fn openai_transcribe_with(settings: &Settings, input: &AsrInput, audio: &Upload) -> anyhow::Result<String> {
     let (base, key_id) = openai_base(settings, true)?;
     let model = settings.asr_model();
     let mut form = multipart::Form::new()
         .part(
             "file",
-            multipart::Part::bytes(input.wav.to_vec())
-                .file_name("audio.wav")
-                .mime_str("audio/wav")?,
+            multipart::Part::bytes(audio.bytes.clone())
+                .file_name(audio.file_name)
+                .mime_str(audio.mime)?,
         )
         .text("model", model)
         .text("response_format", "json");
@@ -137,18 +181,26 @@ pub fn gemini_audio(settings: &Settings, wav: &[u8], system: &str, user: &str) -
     } else {
         settings.llm_model()
     };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
-    let body = json!({
-        "systemInstruction": { "parts": [{ "text": system }] },
-        "contents": [{
-            "role": "user",
-            "parts": [
-                { "inlineData": { "mimeType": "audio/wav", "data": b64 } },
-                { "text": if user.trim().is_empty() { "Transcreva o áudio." } else { user } }
-            ]
-        }]
-    });
-    gemini_call(&k, &model, &body)
+    let body = |audio: &Upload| {
+        json!({
+            "systemInstruction": { "parts": [{ "text": system }] },
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "inlineData": { "mimeType": audio.mime, "data": base64::engine::general_purpose::STANDARD.encode(&audio.bytes) } },
+                    { "text": if user.trim().is_empty() { "Transcreva o áudio." } else { user } }
+                ]
+            }]
+        })
+    };
+    let audio = upload(settings, wav, true);
+    match gemini_call(&k, &model, &body(&audio)) {
+        Err(e) if audio.opus && e.to_string().contains("400") => {
+            log::warn!("Gemini recusou o Opus ({e:#}); reenviando em WAV");
+            gemini_call(&k, &model, &body(&upload(settings, wav, false)))
+        }
+        other => other,
+    }
 }
 
 fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<String> {

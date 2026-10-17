@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
@@ -66,6 +66,7 @@ enum Cmd {
 pub struct AudioService {
     tx: Arc<Mutex<Sender<Cmd>>>,
     pub level: Level,
+    buffer: Arc<Mutex<Buffer>>,
 }
 
 struct Buffer {
@@ -73,14 +74,36 @@ struct Buffer {
     rate: u32,
 }
 
+/// Leitura incremental da gravação em andamento, já em 16 kHz (para o streaming).
+pub struct LiveTap {
+    buffer: Arc<Mutex<Buffer>>,
+    pos: usize,
+    resampler: Option<StreamResampler>,
+}
+
+impl LiveTap {
+    /// Amostras novas desde a última leitura.
+    pub fn read(&mut self) -> Vec<f32> {
+        let (chunk, rate) = {
+            let b = self.buffer.lock();
+            if b.samples.len() < self.pos {
+                return Vec::new(); // a gravação acabou e o buffer foi esvaziado
+            }
+            (b.samples[self.pos..].to_vec(), b.rate)
+        };
+        self.pos += chunk.len();
+        self.resampler.get_or_insert_with(|| StreamResampler::new(rate, TARGET_RATE)).process(&chunk)
+    }
+}
+
 /// Tempo máximo para o driver abrir/fechar o microfone antes de recriarmos a thread de áudio.
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(4);
 
-fn spawn_thread(level: Level) -> Sender<Cmd> {
+fn spawn_thread(level: Level, buffer: Arc<Mutex<Buffer>>) -> Sender<Cmd> {
     let (tx, rx) = unbounded::<Cmd>();
     std::thread::Builder::new()
         .name("audio".into())
-        .spawn(move || audio_thread(rx, level))
+        .spawn(move || audio_thread(rx, level, buffer))
         .expect("thread de áudio");
     tx
 }
@@ -88,15 +111,16 @@ fn spawn_thread(level: Level) -> Sender<Cmd> {
 impl AudioService {
     pub fn start() -> Self {
         let level = Level::default();
-        let tx = spawn_thread(level.clone());
-        Self { tx: Arc::new(Mutex::new(tx)), level }
+        let buffer = Arc::new(Mutex::new(Buffer { samples: Vec::new(), rate: TARGET_RATE }));
+        let tx = spawn_thread(level.clone(), buffer.clone());
+        Self { tx: Arc::new(Mutex::new(tx)), level, buffer }
     }
 
     /// Se o driver travar (acontece com alguns dispositivos Bluetooth/USB), descarta a
     /// thread presa e cria outra, para que o app nunca congele esperando o microfone.
     fn restart(&self) {
         log::warn!("driver de áudio não respondeu; reiniciando a captura");
-        *self.tx.lock() = spawn_thread(self.level.clone());
+        *self.tx.lock() = spawn_thread(self.level.clone(), self.buffer.clone());
     }
 
     pub fn begin(&self, device: Option<String>) -> anyhow::Result<()> {
@@ -107,10 +131,17 @@ impl AudioService {
             Err(_) => {
                 self.restart();
                 Err(anyhow!(
-                    "o serviço de áudio do Windows não respondeu ao abrir o microfone. Isso costuma ser travamento do                      driver (ex.: headsets sem fio). Desconecte/reconecte o microfone ou reinicie o serviço \"Áudio do Windows\"                      (ou o computador)."
+                    "o serviço de áudio do Windows não respondeu ao abrir o microfone. Isso costuma ser travamento do \
+                 driver (ex.: headsets sem fio). Desconecte/reconecte o microfone ou reinicie o serviço \"Áudio do Windows\" \
+                 (ou o computador)."
                 ))
             }
         }
+    }
+
+    /// Leitor da gravação atual; criar logo depois de `begin`.
+    pub fn tap(&self) -> LiveTap {
+        LiveTap { buffer: self.buffer.clone(), pos: 0, resampler: None }
     }
 
     pub fn end(&self) -> Option<Recording> {
@@ -148,11 +179,12 @@ fn find_device(name: Option<&str>) -> Option<cpal::Device> {
     host.default_input_device()
 }
 
-fn audio_thread(rx: Receiver<Cmd>, level: Level) {
+fn audio_thread(rx: Receiver<Cmd>, level: Level, buffer: Arc<Mutex<Buffer>>) {
     // Mantém o stream vivo enquanto grava (o drop encerra a captura).
     let mut _stream: Option<cpal::Stream> = None;
     let mut recording = false;
-    let buffer = Arc::new(Mutex::new(Buffer { samples: Vec::new(), rate: TARGET_RATE }));
+    // Testes (debug): alimenta o áudio injetado em tempo real, como um microfone.
+    let mut test_feed: Option<Arc<AtomicBool>> = None;
 
     for cmd in rx {
         match cmd {
@@ -162,8 +194,27 @@ fn audio_thread(rx: Receiver<Cmd>, level: Level) {
                 buffer.lock().samples.clear();
                 level.set(0.0);
                 // Testes automatizados (debug): com áudio injetado, não abre o dispositivo real.
-                if cfg!(debug_assertions) && std::env::var_os("WISPER_TEST_AUDIO").is_some() {
+                if cfg!(debug_assertions)
+                    && let Some(path) = std::env::var_os("WISPER_TEST_AUDIO")
+                {
                     recording = true;
+                    buffer.lock().rate = TARGET_RATE;
+                    let stop = Arc::new(AtomicBool::new(false));
+                    test_feed = Some(stop.clone());
+                    let buffer = buffer.clone();
+                    std::thread::spawn(move || {
+                        let samples = read_wav_16k(std::path::Path::new(&path)).unwrap_or_default();
+                        let t0 = std::time::Instant::now();
+                        for (i, chunk) in samples.chunks(320).enumerate() {
+                            while t0.elapsed() < Duration::from_millis(20 * i as u64) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            buffer.lock().samples.extend_from_slice(chunk);
+                        }
+                    });
                     let _ = reply.send(Ok(()));
                     continue;
                 }
@@ -180,6 +231,9 @@ fn audio_thread(rx: Receiver<Cmd>, level: Level) {
             }
             Cmd::Stop(reply) => {
                 _stream = None; // drop = para a captura
+                if let Some(stop) = test_feed.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
                 let had_stream = std::mem::take(&mut recording);
                 level.set(0.0);
                 if !had_stream {
@@ -305,7 +359,15 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 /// Lê um WAV PCM16 mono/estéreo e devolve amostras mono em 16 kHz.
 pub fn read_wav_16k(path: &std::path::Path) -> anyhow::Result<Vec<f32>> {
-    let mut r = hound::WavReader::open(path)?;
+    wav_to_16k(hound::WavReader::open(path)?)
+}
+
+/// Mesmo que `read_wav_16k`, a partir dos bytes de um WAV em memória.
+pub fn wav_bytes_16k(wav: &[u8]) -> anyhow::Result<Vec<f32>> {
+    wav_to_16k(hound::WavReader::new(Cursor::new(wav))?)
+}
+
+fn wav_to_16k<R: std::io::Read>(mut r: hound::WavReader<R>) -> anyhow::Result<Vec<f32>> {
     let spec = r.spec();
     let ch = spec.channels.max(1) as usize;
     let raw: Vec<f32> = match spec.sample_format {
@@ -317,4 +379,80 @@ pub fn read_wav_16k(path: &std::path::Path) -> anyhow::Result<Vec<f32>> {
     };
     let mono: Vec<f32> = raw.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
     Ok(resample(&mono, spec.sample_rate, TARGET_RATE))
+}
+
+/// Reamostragem contínua em blocos (mesmo método de `resample`, mantendo o estado
+/// entre um bloco e outro para não criar emendas no áudio enviado em tempo real).
+pub struct StreamResampler {
+    ratio: f64,
+    k: usize,
+    history: std::collections::VecDeque<f32>,
+    acc: f32,
+    filtered: Vec<f32>,
+    /// Posição (em amostras filtradas) da próxima amostra de saída.
+    pos: f64,
+}
+
+impl StreamResampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        let ratio = from as f64 / to as f64;
+        let k = if ratio > 1.0 { ratio.ceil() as usize } else { 1 };
+        Self { ratio, k, history: Default::default(), acc: 0.0, filtered: Vec::new(), pos: 0.0 }
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if (self.ratio - 1.0).abs() < f64::EPSILON {
+            return input.to_vec();
+        }
+        for &x in input {
+            // Média móvel de k amostras (anti-aliasing), igual à versão em lote.
+            self.history.push_back(x);
+            self.acc += x;
+            if self.history.len() > self.k {
+                self.acc -= self.history.pop_front().unwrap_or(0.0);
+            }
+            self.filtered.push(self.acc / self.history.len() as f32);
+        }
+        let mut out = Vec::with_capacity((input.len() as f64 / self.ratio) as usize + 1);
+        while self.pos + 1.0 < self.filtered.len() as f64 {
+            let idx = self.pos as usize;
+            let frac = (self.pos - idx as f64) as f32;
+            let (a, b) = (self.filtered[idx], self.filtered[idx + 1]);
+            out.push(a + (b - a) * frac);
+            self.pos += self.ratio;
+        }
+        // Descarta o que já foi consumido, mantendo a amostra de interpolação.
+        let used = (self.pos as usize).min(self.filtered.len());
+        self.filtered.drain(..used);
+        self.pos -= used as f64;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_resampler_matches_batch() {
+        let input: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let batch = resample(&input, 48_000, 16_000);
+        let mut r = StreamResampler::new(48_000, 16_000);
+        let mut streamed = Vec::new();
+        for chunk in input.chunks(441) {
+            streamed.extend(r.process(chunk));
+        }
+        assert!((streamed.len() as i64 - batch.len() as i64).abs() <= 2, "{} vs {}", streamed.len(), batch.len());
+        let n = streamed.len().min(batch.len());
+        let max_diff = streamed[..n].iter().zip(&batch[..n]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(max_diff < 1e-3, "diferença {max_diff}");
+    }
+
+    #[test]
+    fn stream_resampler_upsamples() {
+        let input: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.02).sin()).collect();
+        let mut r = StreamResampler::new(16_000, 24_000);
+        let out: Vec<f32> = input.chunks(1600).flat_map(|c| r.process(c)).collect();
+        assert!((out.len() as i64 - 24_000).abs() <= 3, "{}", out.len());
+    }
 }
