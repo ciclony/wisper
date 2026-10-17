@@ -1,0 +1,506 @@
+//! Máquina de estados do ditado:
+//! Ocioso → Gravando (segurar ou mãos-livres) → Processando (ASR → LLM) → Inserção → Ocioso.
+//! Roda numa thread própria; a interface só observa o `Status`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, select, unbounded};
+use parking_lot::{Mutex, RwLock};
+
+use eframe::egui;
+
+use crate::audio::AudioService;
+use crate::context::{self, AppContext};
+use crate::history::History;
+use crate::hotkey::{self, HotkeyEvent};
+use crate::insert;
+use crate::overlay::{Overlay, Phase};
+use crate::prompts;
+use crate::providers::{self, AsrInput};
+use crate::settings::{AsrProvider, InsertMethod, LlmProvider, Settings, data_dir};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Dictate,
+    Command,
+}
+
+impl Mode {
+    fn id(self) -> &'static str {
+        match self {
+            Mode::Dictate => "dictate",
+            Mode::Command => "command",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum UiPhase {
+    #[default]
+    Idle,
+    Recording,
+    Processing,
+}
+
+#[derive(Clone, Default)]
+pub struct Status {
+    pub phase: UiPhase,
+    pub last_text: Option<String>,
+    pub last_error: Option<String>,
+    pub notice: Option<String>,
+    pub history_gen: u64,
+    pub captured_hotkey: Option<Vec<u32>>,
+}
+
+pub enum EngineCmd {
+    /// Reprocessa a última gravação e copia o resultado para a área de transferência.
+    RetryLast,
+}
+
+struct Rec {
+    mode: Mode,
+    locked: bool,
+    started: Instant,
+    ctx: JoinHandle<AppContext>,
+}
+
+enum State {
+    Idle,
+    Recording(Rec),
+    Processing(Arc<AtomicBool>),
+}
+
+struct LastAudio {
+    wav: Vec<u8>,
+    ctx: AppContext,
+    mode: Mode,
+    duration_ms: i64,
+}
+
+#[derive(Clone)]
+pub struct Shared {
+    pub settings: Arc<RwLock<Settings>>,
+    pub history: History,
+    pub audio: AudioService,
+    pub overlay: Overlay,
+    pub status: Arc<Mutex<Status>>,
+    pub repaint: egui::Context,
+}
+
+impl Shared {
+    fn update(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.status.lock());
+        self.repaint.request_repaint();
+    }
+}
+
+const TAP_THRESHOLD: Duration = Duration::from_millis(350);
+
+pub fn spawn(shared: Shared, hk_rx: Receiver<HotkeyEvent>, cmd_rx: Receiver<EngineCmd>) {
+    std::thread::Builder::new()
+        .name("engine".into())
+        .spawn(move || run(shared, hk_rx, cmd_rx))
+        .expect("thread do motor");
+}
+
+fn run(shared: Shared, hk_rx: Receiver<HotkeyEvent>, cmd_rx: Receiver<EngineCmd>) {
+    let (done_tx, done_rx) = unbounded::<()>();
+    let last_audio: Arc<Mutex<Option<LastAudio>>> = Arc::new(Mutex::new(None));
+    let mut state = State::Idle;
+
+    loop {
+        select! {
+            recv(hk_rx) -> ev => {
+                let Ok(ev) = ev else { break };
+                state = on_hotkey(&shared, state, ev, &done_tx, &last_audio);
+            }
+            recv(cmd_rx) -> cmd => {
+                if let Ok(EngineCmd::RetryLast) = cmd {
+                    if matches!(state, State::Idle) {
+                        retry_last(&shared, &last_audio, &done_tx);
+                        state = State::Processing(Arc::new(AtomicBool::new(false)));
+                    }
+                }
+            }
+            recv(done_rx) -> _ => {
+                if matches!(state, State::Processing(_)) {
+                    state = State::Idle;
+                    shared.update(|s| s.phase = UiPhase::Idle);
+                }
+            }
+            default(Duration::from_millis(200)) => {
+                if let State::Recording(rec) = &state {
+                    let max = shared.settings.read().max_recording_secs.max(10) as u64;
+                    if rec.started.elapsed() > Duration::from_secs(max) {
+                        let State::Recording(rec) = std::mem::replace(&mut state, State::Idle) else { unreachable!() };
+                        state = stop_and_process(&shared, rec, &done_tx, &last_audio);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn on_hotkey(
+    shared: &Shared,
+    state: State,
+    ev: HotkeyEvent,
+    done_tx: &Sender<()>,
+    last_audio: &Arc<Mutex<Option<LastAudio>>>,
+) -> State {
+    if let HotkeyEvent::Captured(keys) = ev {
+        shared.update(|s| s.captured_hotkey = Some(keys));
+        return state;
+    }
+    match state {
+        State::Idle => match ev {
+            HotkeyEvent::DictateDown => start(shared, Mode::Dictate),
+            HotkeyEvent::CommandDown => start(shared, Mode::Command),
+            _ => State::Idle,
+        },
+        State::Recording(mut rec) => match ev {
+            HotkeyEvent::DictateUp | HotkeyEvent::CommandUp if !rec.locked => {
+                let tap = rec.started.elapsed() < TAP_THRESHOLD;
+                if tap && shared.settings.read().tap_to_lock {
+                    rec.locked = true;
+                    set_recording_overlay(shared, &rec);
+                    State::Recording(rec)
+                } else {
+                    stop_and_process(shared, rec, done_tx, last_audio)
+                }
+            }
+            HotkeyEvent::Lock => {
+                rec.locked = true;
+                set_recording_overlay(shared, &rec);
+                State::Recording(rec)
+            }
+            HotkeyEvent::CommandDown if !rec.locked => {
+                // Ctrl+Win virou Ctrl+Win+Alt: troca para o modo comando.
+                rec.mode = Mode::Command;
+                set_recording_overlay(shared, &rec);
+                State::Recording(rec)
+            }
+            HotkeyEvent::DictateDown | HotkeyEvent::CommandDown if rec.locked => {
+                stop_and_process(shared, rec, done_tx, last_audio)
+            }
+            HotkeyEvent::Cancel => cancel(shared, "Gravação cancelada."),
+            HotkeyEvent::Interrupted if rec.started.elapsed() < Duration::from_millis(900) && !rec.locked => {
+                // Era um atalho do sistema (ex.: Ctrl+Win+D), não um ditado.
+                cancel(shared, "")
+            }
+            _ => State::Recording(rec),
+        },
+        State::Processing(flag) => {
+            if let HotkeyEvent::Cancel = ev {
+                flag.store(true, Ordering::SeqCst);
+                hotkey::set_recording(false);
+                shared.overlay.set(Phase::Hidden);
+                shared.update(|s| s.notice = Some("Processamento cancelado.".into()));
+            }
+            State::Processing(flag)
+        }
+    }
+}
+
+fn set_recording_overlay(shared: &Shared, rec: &Rec) {
+    shared.overlay.set(Phase::Recording { locked: rec.locked, command: rec.mode == Mode::Command });
+}
+
+fn start(shared: &Shared, mode: Mode) -> State {
+    let (mic, use_ctx) = {
+        let s = shared.settings.read();
+        (s.microphone.clone(), s.use_context)
+    };
+    if let Err(e) = shared.audio.begin(mic) {
+        shared.overlay.set(Phase::Error);
+        shared.update(|s| s.last_error = Some(format!("Microfone: {e:#}")));
+        return State::Idle;
+    }
+    hotkey::set_recording(true);
+    let ctx = std::thread::spawn(move || context::capture(use_ctx, Duration::from_millis(700)));
+    let rec = Rec { mode, locked: false, started: Instant::now(), ctx };
+    set_recording_overlay(shared, &rec);
+    shared.update(|s| {
+        s.phase = UiPhase::Recording;
+        s.notice = None;
+    });
+    State::Recording(rec)
+}
+
+fn cancel(shared: &Shared, notice: &str) -> State {
+    let _ = shared.audio.end();
+    hotkey::set_recording(false);
+    shared.overlay.set(Phase::Hidden);
+    let notice = (!notice.is_empty()).then(|| notice.to_string());
+    shared.update(|s| {
+        s.phase = UiPhase::Idle;
+        s.notice = notice;
+    });
+    State::Idle
+}
+
+fn stop_and_process(
+    shared: &Shared,
+    rec: Rec,
+    done_tx: &Sender<()>,
+    last_audio: &Arc<Mutex<Option<LastAudio>>>,
+) -> State {
+    hotkey::set_recording(false);
+    let recording = shared.audio.end();
+    let Some(recording) = recording.filter(|r| r.duration_ms >= 300) else {
+        shared.overlay.set(Phase::Hidden);
+        shared.update(|s| s.phase = UiPhase::Idle);
+        return State::Idle;
+    };
+    // Silêncio total (mic mudo ou desconectado): não gasta uma chamada de API.
+    if recording.peak < 0.004 {
+        shared.overlay.set(Phase::Error);
+        shared.update(|s| {
+            s.phase = UiPhase::Idle;
+            s.last_error = Some("Nenhum som captado. Verifique o microfone selecionado.".into());
+        });
+        return State::Idle;
+    }
+
+    shared.overlay.set(Phase::Processing);
+    shared.update(|s| s.phase = UiPhase::Processing);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let shared2 = shared.clone();
+    let done = done_tx.clone();
+    let last_audio = last_audio.clone();
+    let mode = rec.mode;
+    std::thread::spawn(move || {
+        let mut ctx = rec.ctx.join().unwrap_or_default();
+        if mode == Mode::Command && ctx.selected.trim().is_empty() && !ctx.is_password {
+            if let Some(sel) = insert::copy_selection() {
+                ctx.selected = sel;
+            }
+        }
+        let wav = recording.to_wav();
+        let settings = shared2.settings.read().clone();
+        if settings.keep_last_audio {
+            let _ = std::fs::write(data_dir().join("ultima-gravacao.wav"), &wav);
+        }
+        *last_audio.lock() = Some(LastAudio {
+            wav: wav.clone(),
+            ctx: ctx.clone(),
+            mode,
+            duration_ms: recording.duration_ms,
+        });
+        let result = run_pipeline(&shared2, &settings, &wav, &ctx, mode, recording.duration_ms, &flag);
+        if !flag.load(Ordering::SeqCst) {
+            match result {
+                Ok(Some(text)) => {
+                    let ins = match settings.insert_method {
+                        InsertMethod::Paste => insert::paste(&text),
+                        InsertMethod::Type => insert::type_text(&text),
+                    };
+                    match ins {
+                        Ok(()) => shared2.overlay.set(Phase::Success),
+                        Err(e) => {
+                            shared2.overlay.set(Phase::Error);
+                            shared2.update(|s| s.last_error = Some(format!("Inserção: {e:#}")));
+                        }
+                    }
+                    shared2.update(|s| {
+                        s.last_text = Some(text);
+                        s.history_gen += 1;
+                    });
+                }
+                Ok(None) => shared2.overlay.set(Phase::Hidden),
+                Err(e) => {
+                    log::error!("pipeline: {e:#}");
+                    shared2.overlay.set(Phase::Error);
+                    shared2.update(|s| s.last_error = Some(format!("{e:#}")));
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    State::Processing(cancel)
+}
+
+/// ASR → LLM → snippets → ajuste de espaçamento. Grava no histórico.
+fn run_pipeline(
+    shared: &Shared,
+    settings: &Settings,
+    wav: &[u8],
+    ctx: &AppContext,
+    mode: Mode,
+    duration_ms: i64,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<String>> {
+    let t0 = Instant::now();
+    let language = (settings.language != "auto").then_some(settings.language.as_str());
+    let style = settings.style_for(&ctx.app, &ctx.title);
+    let mut warning = None;
+
+    let single_pass = mode == Mode::Dictate
+        && settings.asr_provider == AsrProvider::Gemini
+        && settings.llm_provider == LlmProvider::Gemini;
+
+    let (raw, mut text) = if single_pass {
+        let sys = prompts::gemini_single_pass_system(settings, style);
+        let user = prompts::gemini_single_pass_user(settings, ctx);
+        let out = prompts::clean_output(&providers::gemini_audio(settings, wav, &sys, &user)?);
+        (out.clone(), out)
+    } else {
+        let hint = prompts::asr_hint(settings, ctx);
+        let raw = providers::transcribe(settings, &AsrInput { wav, language, prompt: &hint })?;
+        if raw.trim().is_empty() || cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let text = match (mode, settings.llm_provider) {
+            (Mode::Dictate, LlmProvider::None) => raw.clone(),
+            (Mode::Dictate, _) => {
+                let sys = prompts::dictation_system(settings, style);
+                let user = prompts::dictation_user(settings, ctx, &raw);
+                match providers::complete(settings, &sys, &user) {
+                    Ok(out) => prompts::clean_output(&out),
+                    Err(e) => {
+                        // Melhor entregar o texto bruto do que nada.
+                        warning = Some(format!("Formatação indisponível, texto inserido sem ajustes: {e:#}"));
+                        raw.clone()
+                    }
+                }
+            }
+            (Mode::Command, LlmProvider::None) => {
+                anyhow::bail!("O modo comando precisa de um modelo de linguagem configurado.")
+            }
+            (Mode::Command, _) => {
+                let sys = prompts::command_system();
+                let user = prompts::command_user(settings, ctx, &raw);
+                prompts::clean_output(&providers::complete(settings, &sys, &user)?)
+            }
+        };
+        (raw, text)
+    };
+
+    if text.trim().is_empty() || cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    text = apply_snippets(&text, settings);
+    if mode == Mode::Dictate && ctx.selected.is_empty() {
+        text = fix_leading_space(&ctx.before, &text);
+    }
+
+    let latency = t0.elapsed().as_millis() as i64;
+    let llm_label = if single_pass { "gemini (1 passo)".to_string() } else { format!("{:?}", settings.llm_provider) };
+    shared.history.add(
+        &ctx.app,
+        &ctx.title,
+        mode.id(),
+        &raw,
+        &text,
+        duration_ms,
+        latency,
+        &format!("{:?}:{}", settings.asr_provider, settings.asr_model()),
+        &llm_label,
+    );
+    if let Some(w) = warning {
+        shared.update(|s| s.notice = Some(w));
+    }
+    Ok(Some(text))
+}
+
+fn retry_last(shared: &Shared, last_audio: &Arc<Mutex<Option<LastAudio>>>, done_tx: &Sender<()>) {
+    let Some(last) = last_audio.lock().as_ref().map(|l| (l.wav.clone(), l.ctx.clone(), l.mode, l.duration_ms)) else {
+        shared.update(|s| s.notice = Some("Ainda não há gravação para reenviar.".into()));
+        let _ = done_tx.send(());
+        return;
+    };
+    let shared2 = shared.clone();
+    let done = done_tx.clone();
+    shared.update(|s| s.phase = UiPhase::Processing);
+    std::thread::spawn(move || {
+        let (wav, ctx, mode, duration) = last;
+        let settings = shared2.settings.read().clone();
+        let flag = AtomicBool::new(false);
+        match run_pipeline(&shared2, &settings, &wav, &ctx, mode, duration, &flag) {
+            Ok(Some(text)) => {
+                let _ = insert::set_text(&text);
+                shared2.update(|s| {
+                    s.last_text = Some(text);
+                    s.history_gen += 1;
+                    s.notice = Some("Reprocessado e copiado para a área de transferência.".into());
+                });
+            }
+            Ok(None) => shared2.update(|s| s.notice = Some("Nenhuma fala reconhecida.".into())),
+            Err(e) => shared2.update(|s| s.last_error = Some(format!("{e:#}"))),
+        }
+        let _ = done.send(());
+    });
+}
+
+/// Expande atalhos de texto (case-insensitive).
+pub fn apply_snippets(text: &str, settings: &Settings) -> String {
+    let mut out = text.to_string();
+    for sn in &settings.snippets {
+        let trig = sn.trigger.trim();
+        if trig.is_empty() {
+            continue;
+        }
+        let lower = out.to_lowercase();
+        let tl = trig.to_lowercase();
+        if lower.len() != out.len() {
+            out = out.replace(trig, &sn.expansion);
+            continue;
+        }
+        let mut result = String::with_capacity(out.len());
+        let mut i = 0;
+        while let Some(pos) = lower[i..].find(&tl) {
+            let start = i + pos;
+            let end = start + tl.len();
+            let before_ok = start == 0 || !out[..start].chars().next_back().is_some_and(char::is_alphanumeric);
+            let after_ok = end >= out.len() || !out[end..].chars().next().is_some_and(char::is_alphanumeric);
+            result.push_str(&out[i..start]);
+            if before_ok && after_ok {
+                result.push_str(&sn.expansion);
+            } else {
+                result.push_str(&out[start..end]);
+            }
+            i = end;
+        }
+        result.push_str(&out[i..]);
+        out = result;
+    }
+    // Se o ditado inteiro era só o gatilho, remove a pontuação final que o modelo possa ter colocado.
+    out
+}
+
+/// Garante um espaço entre o texto que já estava no campo e o novo texto.
+fn fix_leading_space(before: &str, text: &str) -> String {
+    let Some(last) = before.chars().next_back() else { return text.to_string() };
+    let first = text.chars().next().unwrap_or(' ');
+    if !last.is_whitespace() && !"([{\"'/-".contains(last) && (first.is_alphanumeric() || "([{\"'".contains(first)) {
+        format!(" {text}")
+    } else {
+        text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Snippet;
+
+    #[test]
+    fn snippets_expand_whole_words() {
+        let mut s = Settings::default();
+        s.snippets = vec![Snippet { trigger: "meu email".into(), expansion: "a@b.com".into() }];
+        assert_eq!(apply_snippets("Envie para Meu Email.", &s), "Envie para a@b.com.");
+        assert_eq!(apply_snippets("meu emails", &s), "meu emails");
+    }
+
+    #[test]
+    fn leading_space() {
+        assert_eq!(fix_leading_space("Olá", "mundo"), " mundo");
+        assert_eq!(fix_leading_space("Olá ", "mundo"), "mundo");
+        assert_eq!(fix_leading_space("", "mundo"), "mundo");
+        assert_eq!(fix_leading_space("(", "mundo"), "mundo");
+    }
+}

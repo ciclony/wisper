@@ -1,0 +1,314 @@
+//! Camada de provedores de IA.
+//!
+//! Dois papéis independentes (lição dos apps analisados: ASR → LLM):
+//! - **ASR** (voz → texto bruto): OpenAI, Groq, Gemini ou servidor compatível (ex.: Whisper local).
+//! - **LLM** (texto bruto + contexto → texto final): Claude, OpenAI, Gemini, Groq, Ollama...
+//!
+//! Gemini é multimodal, então quando ele faz os dois papéis usamos uma única chamada.
+
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow, bail};
+use base64::Engine as _;
+use reqwest::blocking::{Client, multipart};
+use serde_json::{Value, json};
+
+use crate::settings::{AsrProvider, LlmProvider, Settings};
+
+fn client() -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("Wisper/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("cliente HTTP")
+}
+
+fn api_error(provider: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let msg = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .or_else(|| v.pointer("/error"))
+                .or_else(|| v.pointer("/message"))
+                .and_then(|m| m.as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| body.chars().take(300).collect());
+    let hint = match status.as_u16() {
+        401 | 403 => " (verifique a chave de API)",
+        404 => " (modelo ou endereço inexistente)",
+        429 => " (limite de uso atingido)",
+        _ => "",
+    };
+    anyhow!("{provider} respondeu {status}{hint}: {msg}")
+}
+
+fn key(settings: &Settings, id: &str, provider: &str) -> anyhow::Result<String> {
+    settings
+        .secret(id)
+        .ok_or_else(|| anyhow!("Configure a chave de API do {provider} em \"Contas e IA\"."))
+}
+
+fn openai_base(settings: &Settings, asr: bool) -> (String, &'static str) {
+    if asr {
+        match settings.asr_provider {
+            AsrProvider::OpenAI => ("https://api.openai.com/v1".into(), "openai"),
+            AsrProvider::Groq => ("https://api.groq.com/openai/v1".into(), "groq"),
+            _ => (settings.custom_asr_url.trim_end_matches('/').to_string(), "custom"),
+        }
+    } else {
+        match settings.llm_provider {
+            LlmProvider::OpenAI => ("https://api.openai.com/v1".into(), "openai"),
+            LlmProvider::Groq => ("https://api.groq.com/openai/v1".into(), "groq"),
+            LlmProvider::Ollama => (settings.ollama_url.trim_end_matches('/').to_string(), ""),
+            _ => (settings.custom_llm_url.trim_end_matches('/').to_string(), "custom"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ASR
+
+pub struct AsrInput<'a> {
+    pub wav: &'a [u8],
+    pub language: Option<&'a str>,
+    /// Dica de vocabulário/contexto para o reconhecedor.
+    pub prompt: &'a str,
+}
+
+pub fn transcribe(settings: &Settings, input: &AsrInput) -> anyhow::Result<String> {
+    match settings.asr_provider {
+        AsrProvider::Gemini => {
+            let sys = crate::prompts::transcription_only(input.language);
+            gemini_audio(settings, input.wav, &sys, input.prompt)
+        }
+        _ => openai_transcribe(settings, input),
+    }
+}
+
+fn openai_transcribe(settings: &Settings, input: &AsrInput) -> anyhow::Result<String> {
+    let (base, key_id) = openai_base(settings, true);
+    let model = settings.asr_model();
+    let mut form = multipart::Form::new()
+        .part(
+            "file",
+            multipart::Part::bytes(input.wav.to_vec())
+                .file_name("audio.wav")
+                .mime_str("audio/wav")?,
+        )
+        .text("model", model)
+        .text("response_format", "json");
+    if let Some(lang) = input.language {
+        form = form.text("language", lang.to_string());
+    }
+    if !input.prompt.trim().is_empty() {
+        form = form.text("prompt", input.prompt.to_string());
+    }
+    let mut req = client().post(format!("{base}/audio/transcriptions")).multipart(form);
+    if !key_id.is_empty() {
+        match settings.secret(key_id) {
+            Some(k) => req = req.bearer_auth(k),
+            None if key_id == "custom" => {}
+            None => bail!("Configure a chave de API do {} em \"Contas e IA\".", settings.asr_provider.label()),
+        }
+    }
+    let resp = req.send().context("falha de rede ao transcrever")?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(api_error(settings.asr_provider.label(), status, &body));
+    }
+    let v: Value = serde_json::from_str(&body).context("resposta de transcrição inválida")?;
+    Ok(v["text"].as_str().unwrap_or_default().trim().to_string())
+}
+
+/// Chamada multimodal ao Gemini: áudio + instruções → texto.
+pub fn gemini_audio(settings: &Settings, wav: &[u8], system: &str, user: &str) -> anyhow::Result<String> {
+    let k = key(settings, "gemini", "Google Gemini")?;
+    let model = if settings.asr_provider == AsrProvider::Gemini {
+        settings.asr_model()
+    } else {
+        settings.llm_model()
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
+    let body = json!({
+        "systemInstruction": { "parts": [{ "text": system }] },
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "inlineData": { "mimeType": "audio/wav", "data": b64 } },
+                { "text": if user.trim().is_empty() { "Transcreva o áudio." } else { user } }
+            ]
+        }]
+    });
+    gemini_call(&k, &model, &body)
+}
+
+fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<String> {
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+    let resp = client()
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(body)
+        .send()
+        .context("falha de rede ao chamar o Gemini")?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(api_error("Gemini", status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).context("resposta do Gemini inválida")?;
+    let parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let out: String = parts
+        .iter()
+        .filter(|p| !p["thought"].as_bool().unwrap_or(false))
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    if out.trim().is_empty() {
+        let reason = v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()).unwrap_or("vazio");
+        if reason != "STOP" {
+            bail!("Gemini não retornou texto ({reason})");
+        }
+    }
+    Ok(out.trim().to_string())
+}
+
+// ---------------------------------------------------------------- LLM
+
+pub fn complete(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
+    match settings.llm_provider {
+        LlmProvider::None => bail!("nenhum modelo de linguagem configurado"),
+        LlmProvider::Anthropic => anthropic(settings, system, user),
+        LlmProvider::Gemini => {
+            let k = key(settings, "gemini", "Google Gemini")?;
+            let body = json!({
+                "systemInstruction": { "parts": [{ "text": system }] },
+                "contents": [{ "role": "user", "parts": [{ "text": user }] }]
+            });
+            gemini_call(&k, &settings.llm_model(), &body)
+        }
+        _ => openai_chat(settings, system, user),
+    }
+}
+
+/// Claude via Messages API (HTTP direto: não há SDK oficial da Anthropic para Rust).
+fn anthropic(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
+    let k = key(settings, "anthropic", "Anthropic Claude")?;
+    let model = settings.llm_model();
+    // Modelos da geração 5 aceitam `effort`; "low" mantém a latência baixa
+    // para uma tarefa curta como limpar um ditado.
+    let gen5 = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5"]
+        .iter()
+        .any(|p| model.starts_with(p));
+    // Fallback no servidor quando o classificador de segurança recusa o pedido.
+    let fallback = ["claude-opus-5", "claude-sonnet-5-5", "claude-fable-5"]
+        .iter()
+        .any(|p| model.starts_with(p));
+    let mut body = json!({
+        "model": model,
+        "max_tokens": 8000,
+        "system": system,
+        "messages": [{ "role": "user", "content": user }],
+    });
+    if gen5 {
+        body["output_config"] = json!({ "effort": "low" });
+    }
+    let mut req = client()
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", k)
+        .header("anthropic-version", "2023-06-01");
+    if fallback {
+        body["fallbacks"] = json!("default");
+        req = req.header("anthropic-beta", "server-side-fallback-2026-07-01");
+    }
+    let resp = req.json(&body).send().context("falha de rede ao chamar o Claude")?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(api_error("Claude", status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).context("resposta do Claude inválida")?;
+    if v["stop_reason"].as_str() == Some("refusal") {
+        bail!("o Claude recusou este pedido");
+    }
+    let out: String = v["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    Ok(out.trim().to_string())
+}
+
+/// Chat Completions compatível com OpenAI (OpenAI, Groq, Ollama, LM Studio, OpenRouter...).
+fn openai_chat(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
+    let (base, key_id) = openai_base(settings, false);
+    let model = settings.llm_model();
+    if model.trim().is_empty() {
+        bail!("Informe o nome do modelo em \"Contas e IA\".");
+    }
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ]
+    });
+    if settings.llm_provider == LlmProvider::OpenAI && (model.starts_with("gpt-5") || model.starts_with('o')) {
+        body["reasoning_effort"] = json!("low");
+    }
+    let mut req = client().post(format!("{base}/chat/completions")).json(&body);
+    if !key_id.is_empty() {
+        match settings.secret(key_id) {
+            Some(k) => req = req.bearer_auth(k),
+            None if key_id == "custom" => {}
+            None => bail!("Configure a chave de API do {} em \"Contas e IA\".", settings.llm_provider.label()),
+        }
+    }
+    let resp = req.send().context("falha de rede ao chamar o modelo")?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(api_error(settings.llm_provider.label(), status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).context("resposta do modelo inválida")?;
+    Ok(v.pointer("/choices/0/message/content")
+        .and_then(|c| c.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
+// ---------------------------------------------------------------- Testes de conexão
+
+/// Gera 1 s de silêncio em WAV para testar o reconhecedor.
+fn silent_wav() -> Vec<u8> {
+    crate::audio::Recording { samples: vec![0.0; 16_000], duration_ms: 1000, peak: 0.0 }.to_wav()
+}
+
+pub fn test_asr(settings: &Settings) -> anyhow::Result<String> {
+    let wav = silent_wav();
+    transcribe(settings, &AsrInput { wav: &wav, language: None, prompt: "" })?;
+    Ok(format!("{} respondeu com sucesso ({})", settings.asr_provider.label(), settings.asr_model()))
+}
+
+pub fn test_llm(settings: &Settings) -> anyhow::Result<String> {
+    if settings.llm_provider == LlmProvider::None {
+        return Ok("Sem pós-processamento: o texto será inserido como transcrito.".into());
+    }
+    let out = complete(settings, "Responda apenas com a palavra OK.", "Teste de conexão.")?;
+    Ok(format!(
+        "{} respondeu \"{}\" ({})",
+        settings.llm_provider.label(),
+        out.chars().take(40).collect::<String>(),
+        settings.llm_model()
+    ))
+}

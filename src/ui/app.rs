@@ -1,0 +1,1218 @@
+//! Janela principal do Wisper.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crossbeam_channel::{Receiver, Sender};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit,
+    ThemePreference, Vec2, ViewportCommand,
+};
+use parking_lot::Mutex;
+
+use super::theme::{self, icon, palette};
+use super::widgets::*;
+use crate::audio;
+use crate::engine::{EngineCmd, Shared, UiPhase};
+use crate::history::{Entry, Stats};
+use crate::hotkey::{self, key_name};
+use crate::providers;
+use crate::settings::{AsrProvider, InsertMethod, LlmProvider, Settings, Snippet, Style, StyleRule, ThemeChoice};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    History,
+    Dictionary,
+    Snippets,
+    Styles,
+    Ai,
+    Settings,
+}
+
+impl Page {
+    const ALL: [(Page, char, &'static str); 7] = [
+        (Page::Home, icon::HOME, "Início"),
+        (Page::History, icon::HISTORY, "Histórico"),
+        (Page::Dictionary, icon::BOOK, "Dicionário"),
+        (Page::Snippets, icon::SNIPPET, "Atalhos de texto"),
+        (Page::Styles, icon::STYLE, "Estilos"),
+        (Page::Ai, icon::AI, "Contas e IA"),
+        (Page::Settings, icon::SETTINGS, "Configurações"),
+    ];
+}
+
+pub enum TrayMsg {
+    Show,
+    Retry,
+    Quit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HotkeyTarget {
+    Dictate,
+    Command,
+}
+
+type TestSlot = Arc<Mutex<Option<Result<String, String>>>>;
+
+pub struct WisperApp {
+    shared: Shared,
+    cmd_tx: Sender<EngineCmd>,
+    tray_rx: Receiver<TrayMsg>,
+    _tray: Option<tray_icon::TrayIcon>,
+    logo: Option<egui::TextureHandle>,
+    page: Page,
+    quitting: bool,
+
+    history_query: String,
+    history: Vec<Entry>,
+    recent: Vec<Entry>,
+    stats: Stats,
+    seen_gen: u64,
+    expanded: Option<i64>,
+    confirm_clear: bool,
+
+    new_word: String,
+    new_trigger: String,
+    new_expansion: String,
+    new_rule: String,
+    new_rule_style: Style,
+
+    key_inputs: HashMap<&'static str, String>,
+    test_asr: TestSlot,
+    test_llm: TestSlot,
+
+    capturing: Option<HotkeyTarget>,
+    devices: Vec<String>,
+    /// Quadros restantes para reesconder a janela ao iniciar com `--minimized`
+    /// (o eframe sempre a mostra depois do primeiro quadro).
+    hide_frames: u8,
+}
+
+const KEY_LINKS: [(&str, &str, &str); 4] = [
+    ("openai", "OpenAI", "https://platform.openai.com/api-keys"),
+    ("anthropic", "Anthropic (Claude)", "https://console.anthropic.com/settings/keys"),
+    ("gemini", "Google Gemini", "https://aistudio.google.com/apikey"),
+    ("groq", "Groq", "https://console.groq.com/keys"),
+];
+
+impl WisperApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Shared,
+        cmd_tx: Sender<EngineCmd>,
+        tray_rx: Receiver<TrayMsg>,
+        tray: Option<tray_icon::TrayIcon>,
+        start_hidden: bool,
+    ) -> Self {
+        theme::install(&cc.egui_ctx);
+        let s = shared.settings.read().clone();
+        apply_theme(&cc.egui_ctx, s.theme);
+        let logo = {
+            let size = 96;
+            let img = egui::ColorImage::from_rgba_unmultiplied([size, size], &crate::gfx::app_icon(size));
+            Some(cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR))
+        };
+        let first_run = !s.secrets.values().any(|_| true);
+        Self {
+            shared,
+            cmd_tx,
+            tray_rx,
+            _tray: tray,
+            logo,
+            page: if first_run { Page::Ai } else { Page::Home },
+            quitting: false,
+            history_query: String::new(),
+            history: Vec::new(),
+            recent: Vec::new(),
+            stats: Stats::default(),
+            seen_gen: u64::MAX,
+            expanded: None,
+            confirm_clear: false,
+            new_word: String::new(),
+            new_trigger: String::new(),
+            new_expansion: String::new(),
+            new_rule: String::new(),
+            new_rule_style: Style::Casual,
+            key_inputs: HashMap::new(),
+            test_asr: Arc::default(),
+            test_llm: Arc::default(),
+            capturing: None,
+            devices: audio::list_input_devices(),
+            hide_frames: if start_hidden { 4 } else { 0 },
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        self.shared.settings.read().clone()
+    }
+
+    /// Altera, salva e aplica efeitos colaterais das configurações.
+    fn edit(&self, ctx: &egui::Context, f: impl FnOnce(&mut Settings)) {
+        let snapshot = {
+            let mut s = self.shared.settings.write();
+            let before = s.clone();
+            f(&mut s);
+            s.save();
+            (before, s.clone())
+        };
+        let (before, after) = snapshot;
+        if before.hotkey_dictate != after.hotkey_dictate || before.hotkey_command != after.hotkey_command {
+            hotkey::set_hotkeys(after.hotkey_dictate.clone(), after.hotkey_command.clone());
+        }
+        if before.theme != after.theme {
+            apply_theme(ctx, after.theme);
+        }
+        if before.autostart != after.autostart {
+            crate::autostart::set(after.autostart);
+        }
+    }
+
+    fn refresh_history(&mut self, force: bool) {
+        let generation = self.shared.status.lock().history_gen;
+        if force || generation != self.seen_gen {
+            self.seen_gen = generation;
+            self.history = self.shared.history.list(&self.history_query, 300);
+            self.recent = self.shared.history.list("", 4);
+            self.stats = self.shared.history.stats();
+        }
+    }
+
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.tray_rx.try_recv() {
+            match msg {
+                TrayMsg::Show => {
+                    self.hide_frames = 0;
+                    show_window(ctx);
+                }
+                TrayMsg::Retry => {
+                    let _ = self.cmd_tx.send(EngineCmd::RetryLast);
+                }
+                TrayMsg::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, t: ThemeChoice) {
+    ctx.set_theme(match t {
+        ThemeChoice::System => ThemePreference::System,
+        ThemeChoice::Light => ThemePreference::Light,
+        ThemeChoice::Dark => ThemePreference::Dark,
+    });
+}
+
+pub fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+}
+
+impl eframe::App for WisperApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+        self.handle_tray(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            // Fechar a janela só a esconde: o ditado continua ativo na bandeja.
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        let dark = ctx.global_style().visuals.dark_mode;
+        self.shared.overlay.set_dark(dark);
+
+        // Resultado do modo "gravar atalho".
+        let captured = self.shared.status.lock().captured_hotkey.take();
+        if let (Some(keys), Some(target)) = (captured, self.capturing.take()) {
+            self.edit(ctx, |s| match target {
+                HotkeyTarget::Dictate => s.hotkey_dictate = keys,
+                HotkeyTarget::Command => s.hotkey_command = keys,
+            });
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.refresh_history(false);
+        let p = palette(&ctx);
+        let phase = self.shared.status.lock().phase;
+        if phase != UiPhase::Idle || self.capturing.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        egui::Panel::left("nav")
+            .exact_size(236.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.sidebar).inner_margin(Margin { left: 14, right: 14, top: 18, bottom: 14 }))
+            .show(ui, |ui| self.sidebar(ui, phase));
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 36, right: 28, top: 22, bottom: 8 }))
+            .show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let w = ui.available_width().min(880.0);
+                    ui.set_max_width(w);
+                    self.banners(ui);
+                    match self.page {
+                        Page::Home => self.page_home(ui, phase),
+                        Page::History => self.page_history(ui),
+                        Page::Dictionary => self.page_dictionary(ui),
+                        Page::Snippets => self.page_snippets(ui),
+                        Page::Styles => self.page_styles(ui),
+                        Page::Ai => self.page_ai(ui),
+                        Page::Settings => self.page_settings(ui),
+                    }
+                    ui.add_space(24.0);
+                });
+            });
+    }
+}
+
+// ----------------------------------------------------------------------- layout
+
+impl WisperApp {
+    fn sidebar(&mut self, ui: &mut egui::Ui, phase: UiPhase) {
+        let p = palette(ui.ctx());
+        ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(34.0)).corner_radius(8.0));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(semibold("Wisper", 19.0).color(p.text));
+                ui.label(RichText::new("ditado com IA").size(12.0).color(p.text_muted));
+            });
+        });
+        ui.add_space(22.0);
+
+        for (page, ic, label) in Page::ALL {
+            let selected = self.page == page;
+            let (fill, color) = if selected { (p.accent_soft, p.accent) } else { (Color32::TRANSPARENT, p.text) };
+            let resp = Frame::new()
+                .fill(fill)
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(icon_text(ic, 15.0, color));
+                        ui.add_space(4.0);
+                        let text = if selected { semibold(label, 14.5).color(color) } else { RichText::new(label).size(14.5).color(color) };
+                        ui.label(text);
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() && !selected {
+                ui.painter().rect_filled(resp.rect, CornerRadius::same(9), p.card_hover.gamma_multiply(0.6));
+            }
+            if resp.clicked() {
+                self.page = page;
+                self.refresh_history(true);
+            }
+            ui.add_space(-6.0);
+        }
+
+        ui.add_space((ui.available_height() - 100.0).max(8.0));
+        {
+            let (dot, label) = match phase {
+                UiPhase::Idle => (p.success, "Pronto para ditar"),
+                UiPhase::Recording => (Color32::from_rgb(0xFF, 0x4D, 0x4F), "Gravando…"),
+                UiPhase::Processing => (p.accent, "Processando…"),
+            };
+            let s = self.settings();
+            Frame::new()
+                .fill(p.card)
+                .stroke(Stroke::new(1.0, p.stroke))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.5, dot);
+                            ui.label(RichText::new(label).size(13.0).color(p.text));
+                        });
+                        ui.add_space(2.0);
+                        keycaps(ui, &s.hotkey_dictate.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                    });
+                });
+        }
+    }
+
+    fn banners(&mut self, ui: &mut egui::Ui) {
+        let (err, notice) = {
+            let s = self.shared.status.lock();
+            (s.last_error.clone(), s.notice.clone())
+        };
+        if let Some(e) = err {
+            if banner(ui, BannerKind::Error, &e) {
+                self.shared.status.lock().last_error = None;
+            }
+            ui.add_space(8.0);
+        }
+        if let Some(n) = notice {
+            if banner(ui, BannerKind::Info, &n) {
+                self.shared.status.lock().notice = None;
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    // ------------------------------------------------------------------- Início
+
+    fn page_home(&mut self, ui: &mut egui::Ui, phase: UiPhase) {
+        let p = palette(ui.ctx());
+        let s = self.settings();
+        let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
+        let greeting = match hour {
+            5..=11 => "Bom dia!",
+            12..=17 => "Boa tarde!",
+            _ => "Boa noite!",
+        };
+        page_header(ui, greeting, "Fale em qualquer app — o Wisper transcreve, formata e insere o texto onde está o cursor.");
+
+        let needs_asr = match s.asr_provider {
+            AsrProvider::Custom => false,
+            other => !s.has_secret(other.key_id()),
+        };
+        let needs_llm = !matches!(s.llm_provider, LlmProvider::None | LlmProvider::Ollama | LlmProvider::Custom)
+            && !s.has_secret(s.llm_provider.key_id());
+        if needs_asr || needs_llm {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(icon_text(icon::KEY, 22.0, p.warning));
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 150.0);
+                        ui.label(semibold("Conecte uma IA para começar", 16.0).color(p.text));
+                        ui.add(egui::Label::new(
+                            RichText::new("Escolha quem transcreve sua voz e quem formata o texto — OpenAI, Gemini, Claude, Groq ou um servidor local.")
+                                .color(p.text_muted)
+                                .size(13.5),
+                        ).wrap());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, "Configurar IA").clicked() {
+                            self.page = Page::Ai;
+                        }
+                    });
+                });
+            });
+            ui.add_space(12.0);
+        }
+
+        // Cartão principal com instruções e estado.
+        let (ring, title) = match phase {
+            UiPhase::Idle => (p.accent, "Pronto para ditar"),
+            UiPhase::Recording => (Color32::from_rgb(0xFF, 0x4D, 0x4F), "Ouvindo…"),
+            UiPhase::Processing => (p.accent, "Transcrevendo e formatando…"),
+        };
+        Frame::new()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0, p.stroke))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(76.0), egui::Sense::hover());
+                    let t = ui.input(|i| i.time) as f32;
+                    let pulse = if phase == UiPhase::Idle { 0.0 } else { (t * 3.0).sin().abs() };
+                    ui.painter().circle_filled(rect.center(), 34.0 + pulse * 4.0, ring.gamma_multiply(0.15));
+                    ui.painter().circle_filled(rect.center(), 27.0, ring);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        icon::MIC.to_string(),
+                        egui::FontId::new(24.0, egui::FontFamily::Name("icons".into())),
+                        Color32::WHITE,
+                    );
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.label(semibold(title, 20.0).color(p.text));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Segure").color(p.text_muted));
+                            keycaps(ui, &s.hotkey_dictate.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                            ui.label(RichText::new("e fale. Solte para inserir.").color(p.text_muted));
+                        });
+                        ui.add_space(2.0);
+                        muted(ui, "Toque rápido ou Espaço (segurando o atalho) = modo mãos-livres  •  Esc cancela");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Modo comando:").color(p.text_muted).size(13.5));
+                            keycaps(ui, &s.hotkey_command.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                            ui.label(RichText::new("— selecione um texto e diga o que fazer com ele.").color(p.text_muted).size(13.5));
+                        });
+                    });
+                });
+            });
+
+        ui.add_space(14.0);
+        let st = self.stats.clone();
+        let w = (ui.available_width() - 30.0) / 4.0;
+        ui.horizontal(|ui| {
+            stat_tile(ui, icon::WORDS, &fmt_num(st.words), "palavras ditadas", w);
+            stat_tile(ui, icon::SPEED, &format!("{:.0}", st.wpm()), "palavras/minuto", w);
+            stat_tile(ui, icon::CLOCK, &fmt_minutes(st.minutes_saved()), "economizados", w);
+            stat_tile(ui, icon::BOLT, &fmt_num(st.today_words), "palavras hoje", w);
+        });
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.label(semibold("Recentes", 17.0).color(p.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ghost_button(ui, Some(icon::HISTORY), "Ver tudo").clicked() {
+                    self.page = Page::History;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if self.recent.is_empty() {
+            card(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(icon_text(icon::MIC, 26.0, p.text_muted));
+                    muted(ui, "Suas transcrições aparecerão aqui.");
+                    ui.add_space(8.0);
+                });
+            });
+        }
+        let recent = self.recent.clone();
+        for e in &recent {
+            self.entry_card(ui, e, false);
+        }
+    }
+
+    fn entry_card(&mut self, ui: &mut egui::Ui, e: &Entry, actions: bool) {
+        let p = palette(ui.ctx());
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(e.created_at.format("%d/%m %H:%M").to_string()).size(12.5).color(p.text_muted));
+                if !e.app.is_empty() {
+                    Frame::new()
+                        .fill(p.accent_soft)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&e.app).size(12.0).color(p.accent));
+                        });
+                }
+                if e.mode == "command" {
+                    ui.label(RichText::new("comando").size(12.0).color(p.warning));
+                }
+                ui.label(
+                    RichText::new(format!("{:.1}s de fala · {:.1}s de processamento", e.duration_ms as f64 / 1000.0, e.latency_ms as f64 / 1000.0))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if actions && icon_button(ui, icon::DELETE, "Excluir").clicked() {
+                        self.shared.history.delete(e.id);
+                        self.refresh_history(true);
+                    }
+                    if actions && e.raw_text != e.final_text {
+                        let open = self.expanded == Some(e.id);
+                        if icon_button(ui, icon::INFO, if open { "Ocultar original" } else { "Ver transcrição original" }).clicked() {
+                            self.expanded = if open { None } else { Some(e.id) };
+                        }
+                    }
+                    if icon_button(ui, icon::COPY, "Copiar").clicked() {
+                        ui.ctx().copy_text(e.final_text.clone());
+                        self.shared.status.lock().notice = Some("Texto copiado.".into());
+                    }
+                });
+            });
+            ui.add(egui::Label::new(RichText::new(&e.final_text).size(14.5).color(p.text)).wrap());
+            if self.expanded == Some(e.id) {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(p.input)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Transcrição original").size(12.0).color(p.text_muted));
+                        ui.add(egui::Label::new(RichText::new(&e.raw_text).size(13.5).color(p.text_muted)).wrap());
+                    });
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    // ------------------------------------------------------------------- Histórico
+
+    fn page_history(&mut self, ui: &mut egui::Ui) {
+        let p = palette(ui.ctx());
+        page_header(ui, "Histórico", "Tudo fica salvo apenas neste computador.");
+        ui.horizontal(|ui| {
+            Frame::new()
+                .fill(p.input)
+                .stroke(Stroke::new(1.0, p.stroke))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(icon_text(icon::SEARCH, 13.0, p.text_muted));
+                        let r = ui.add(
+                            TextEdit::singleline(&mut self.history_query)
+                                .hint_text("Buscar no texto ou no app…")
+                                .frame(egui::Frame::NONE)
+                                .desired_width(320.0),
+                        );
+                        if r.changed() {
+                            self.refresh_history(true);
+                        }
+                    });
+                });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.confirm_clear {
+                    if ghost_button(ui, None, "Cancelar").clicked() {
+                        self.confirm_clear = false;
+                    }
+                    let b = egui::Button::new(RichText::new("Confirmar exclusão").color(Color32::WHITE)).fill(p.danger);
+                    if ui.add(b).clicked() {
+                        self.shared.history.clear();
+                        self.confirm_clear = false;
+                        self.refresh_history(true);
+                    }
+                } else if ghost_button(ui, Some(icon::DELETE), "Limpar histórico").clicked() {
+                    self.confirm_clear = true;
+                }
+                if ghost_button(ui, Some(icon::REFRESH), "Reprocessar última gravação").on_hover_text("Envia de novo o último áudio e copia o resultado").clicked() {
+                    let _ = self.cmd_tx.send(EngineCmd::RetryLast);
+                }
+            });
+        });
+        ui.add_space(10.0);
+        if self.history.is_empty() {
+            muted(ui, "Nenhuma transcrição encontrada.");
+        }
+        let items = self.history.clone();
+        for e in &items {
+            self.entry_card(ui, e, true);
+        }
+    }
+
+    // ------------------------------------------------------------------- Dicionário
+
+    fn page_dictionary(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        page_header(
+            ui,
+            "Dicionário",
+            "Nomes, siglas e termos que a IA deve escrever exatamente assim (ex.: nomes de clientes, produtos, jargões).",
+        );
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(TextEdit::singleline(&mut self.new_word).hint_text("Ex.: Kubernetes, Dra. Lívia, PickForge").desired_width(380.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if primary_button(ui, "Adicionar").clicked() || enter {
+                    let words: Vec<String> = self
+                        .new_word
+                        .split([',', ';', '\n'])
+                        .map(|w| w.trim().to_string())
+                        .filter(|w| !w.is_empty())
+                        .collect();
+                    if !words.is_empty() {
+                        self.edit(&ctx, |s| {
+                            for w in words {
+                                if !s.dictionary.iter().any(|x| x.eq_ignore_ascii_case(&w)) {
+                                    s.dictionary.push(w);
+                                }
+                            }
+                        });
+                        self.new_word.clear();
+                        r.request_focus();
+                    }
+                }
+            });
+            muted(ui, "Dica: separe várias palavras com vírgula.");
+        });
+        ui.add_space(12.0);
+        let words = self.settings().dictionary;
+        if words.is_empty() {
+            muted(ui, "Seu dicionário está vazio.");
+        }
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            for (i, w) in words.iter().enumerate() {
+                if chip(ui, w) {
+                    remove = Some(i);
+                }
+            }
+        });
+        if let Some(i) = remove {
+            self.edit(&ctx, |s| {
+                s.dictionary.remove(i);
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------- Snippets
+
+    fn page_snippets(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        page_header(
+            ui,
+            "Atalhos de texto",
+            "Diga a frase-gatilho e o Wisper insere o texto completo (assinaturas, endereços, links…).",
+        );
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Quando eu disser").size(13.0).color(p.text_muted));
+                    ui.add(TextEdit::singleline(&mut self.new_trigger).hint_text("ex.: minha assinatura").desired_width(220.0));
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Inserir").size(13.0).color(p.text_muted));
+                    ui.add(TextEdit::multiline(&mut self.new_expansion).hint_text("Texto completo…").desired_rows(2).desired_width(380.0));
+                });
+            });
+            if primary_button(ui, "Adicionar atalho").clicked()
+                && !self.new_trigger.trim().is_empty()
+                && !self.new_expansion.trim().is_empty()
+            {
+                let sn = Snippet { trigger: self.new_trigger.trim().into(), expansion: self.new_expansion.clone() };
+                self.edit(&ctx, |s| s.snippets.push(sn));
+                self.new_trigger.clear();
+                self.new_expansion.clear();
+            }
+        });
+        ui.add_space(10.0);
+        let snippets = self.settings().snippets;
+        let mut remove = None;
+        for (i, sn) in snippets.iter().enumerate() {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(semibold(format!("“{}”", sn.trigger), 14.5).color(p.accent));
+                    ui.label(icon_text('\u{E72A}', 12.0, p.text_muted));
+                    ui.add(egui::Label::new(RichText::new(&sn.expansion).color(p.text)).truncate());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, icon::DELETE, "Excluir").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = remove {
+            self.edit(&ctx, |s| {
+                s.snippets.remove(i);
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------- Estilos
+
+    fn page_styles(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        page_header(ui, "Estilos", "O tom do texto se adapta ao app em que você está ditando.");
+        let s = self.settings();
+
+        card(ui, |ui| {
+            section_title(ui, icon::STYLE, "Estilo padrão");
+            let mut default = s.default_style;
+            ui.horizontal_wrapped(|ui| {
+                for st in Style::ALL {
+                    if ui.selectable_label(default == st, st.label()).on_hover_text(st.description()).clicked() {
+                        default = st;
+                    }
+                }
+            });
+            muted(ui, default.description());
+            if default != s.default_style {
+                self.edit(&ctx, |x| x.default_style = default);
+            }
+        });
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, icon::GLOBE, "Regras por aplicativo");
+            muted(ui, "O trecho é procurado no nome do programa (ex.: slack, outlook) ou no título da janela (ex.: Gmail).");
+            ui.add_space(6.0);
+            let mut rules = s.style_rules.clone();
+            let mut changed = false;
+            let mut remove = None;
+            egui::Grid::new("rules").num_columns(3).spacing([12.0, 8.0]).striped(false).show(ui, |ui| {
+                ui.label(RichText::new("App ou site").size(12.5).color(p.text_muted));
+                ui.label(RichText::new("Estilo").size(12.5).color(p.text_muted));
+                ui.label("");
+                ui.end_row();
+                for (i, r) in rules.iter_mut().enumerate() {
+                    changed |= ui.add_sized([240.0, 30.0], TextEdit::singleline(&mut r.pattern)).lost_focus();
+                    egui::ComboBox::from_id_salt(("style", i)).selected_text(r.style.label()).width(200.0).show_ui(ui, |ui| {
+                        for st in Style::ALL {
+                            changed |= ui.selectable_value(&mut r.style, st, st.label()).clicked();
+                        }
+                    });
+                    if icon_button(ui, icon::DELETE, "Remover regra").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+                ui.add_sized([240.0, 30.0], TextEdit::singleline(&mut self.new_rule).hint_text("ex.: notion"));
+                egui::ComboBox::from_id_salt("new-style").selected_text(self.new_rule_style.label()).width(200.0).show_ui(ui, |ui| {
+                    for st in Style::ALL {
+                        ui.selectable_value(&mut self.new_rule_style, st, st.label());
+                    }
+                });
+                if icon_button(ui, icon::ADD, "Adicionar regra").clicked() && !self.new_rule.trim().is_empty() {
+                    rules.push(StyleRule { pattern: self.new_rule.trim().to_lowercase(), style: self.new_rule_style });
+                    self.new_rule.clear();
+                    changed = true;
+                }
+                ui.end_row();
+            });
+            if let Some(i) = remove {
+                rules.remove(i);
+                changed = true;
+            }
+            if changed || rules != s.style_rules {
+                self.edit(&ctx, |x| x.style_rules = rules);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------- Contas e IA
+
+    fn page_ai(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        page_header(
+            ui,
+            "Contas e IA",
+            "Escolha quais IAs transcrevem sua voz e formatam o texto. Suas chaves ficam cifradas neste computador (DPAPI do Windows).",
+        );
+
+        card(ui, |ui| {
+            section_title(ui, icon::SHIELD, "Sobre usar sua assinatura");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "• ChatGPT Plus/Pro: a OpenAI oferece \"Sign in with ChatGPT\" para apps parceiros — previsto numa próxima versão do Wisper.\n\
+                         • Claude Pro/Max e Gemini (Google AI Pro): os termos da Anthropic e do Google não permitem que apps de terceiros usem a assinatura. \
+                         Use uma chave de API (o Google AI Studio tem nível gratuito).\n\
+                         • Sem custo e offline: aponte o reconhecimento para um servidor Whisper local e a formatação para o Ollama.",
+                    )
+                    .size(13.5)
+                    .color(p.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(RichText::new("Entrar com ChatGPT (em breve)").color(p.text_muted));
+                ui.add_enabled(false, b);
+            });
+        });
+        ui.add_space(12.0);
+
+        let s = self.settings();
+
+        // --- Reconhecimento de voz
+        card(ui, |ui| {
+            section_title(ui, icon::MIC, "1. Reconhecimento de voz (voz → texto)");
+            let mut asr = s.asr_provider;
+            setting_row(ui, "Provedor", "Quem converte o áudio em texto.", |ui| {
+                egui::ComboBox::from_id_salt("asr").selected_text(asr.label()).width(260.0).show_ui(ui, |ui| {
+                    for a in AsrProvider::ALL {
+                        ui.selectable_value(&mut asr, a, a.label());
+                    }
+                });
+            });
+            if asr != s.asr_provider {
+                self.edit(&ctx, |x| x.asr_provider = asr);
+            }
+            let s = self.settings();
+            let mut model = s.asr_model();
+            setting_row(ui, "Modelo", "", |ui| {
+                model_picker(ui, "asr-model", &mut model, s.asr_provider.suggested_models());
+            });
+            if model != s.asr_model() {
+                self.edit(&ctx, |x| x.set_asr_model(model));
+            }
+            if s.asr_provider == AsrProvider::Custom {
+                let mut url = s.custom_asr_url.clone();
+                setting_row(ui, "Endereço do servidor", "Compatível com /v1/audio/transcriptions (faster-whisper-server, LocalAI, whisper.cpp…).", |ui| {
+                    ui.add(TextEdit::singleline(&mut url).desired_width(260.0));
+                });
+                if url != s.custom_asr_url {
+                    self.edit(&ctx, |x| x.custom_asr_url = url);
+                }
+            }
+            let key_id = s.asr_provider.key_id();
+            self.key_row(ui, key_id, s.asr_provider == AsrProvider::Custom);
+            let st = self.shared.settings.clone();
+            test_row(ui, &self.test_asr, "Testar reconhecimento", move || providers::test_asr(&st.read().clone()));
+        });
+        ui.add_space(12.0);
+
+        // --- Formatação
+        card(ui, |ui| {
+            section_title(ui, icon::AI, "2. Formatação com IA (texto bruto → texto final)");
+            let s = self.settings();
+            let mut llm = s.llm_provider;
+            setting_row(ui, "Provedor", "Remove vícios de fala, pontua, aplica correções e o estilo do app.", |ui| {
+                egui::ComboBox::from_id_salt("llm").selected_text(llm.label()).width(260.0).show_ui(ui, |ui| {
+                    for l in LlmProvider::ALL {
+                        ui.selectable_value(&mut llm, l, l.label());
+                    }
+                });
+            });
+            if llm != s.llm_provider {
+                self.edit(&ctx, |x| x.llm_provider = llm);
+            }
+            let s = self.settings();
+            if s.llm_provider != LlmProvider::None {
+                let mut model = s.llm_model();
+                setting_row(ui, "Modelo", "", |ui| {
+                    model_picker(ui, "llm-model", &mut model, s.llm_provider.suggested_models());
+                });
+                if model != s.llm_model() {
+                    self.edit(&ctx, |x| x.set_llm_model(model));
+                }
+            }
+            match s.llm_provider {
+                LlmProvider::Ollama => {
+                    let mut url = s.ollama_url.clone();
+                    setting_row(ui, "Endereço do Ollama", "", |ui| {
+                        ui.add(TextEdit::singleline(&mut url).desired_width(260.0));
+                    });
+                    if url != s.ollama_url {
+                        self.edit(&ctx, |x| x.ollama_url = url);
+                    }
+                }
+                LlmProvider::Custom => {
+                    let mut url = s.custom_llm_url.clone();
+                    setting_row(ui, "Endereço do servidor", "Compatível com /v1/chat/completions (LM Studio, OpenRouter, vLLM…).", |ui| {
+                        ui.add(TextEdit::singleline(&mut url).desired_width(260.0));
+                    });
+                    if url != s.custom_llm_url {
+                        self.edit(&ctx, |x| x.custom_llm_url = url);
+                    }
+                    self.key_row(ui, "custom", true);
+                }
+                LlmProvider::None => {
+                    muted(ui, "O texto será inserido exatamente como foi transcrito. O modo comando fica indisponível.");
+                }
+                other => {
+                    if other.key_id() != s.asr_provider.key_id() {
+                        self.key_row(ui, other.key_id(), false);
+                    } else {
+                        muted(ui, "Usa a mesma chave do reconhecimento de voz.");
+                    }
+                }
+            }
+            if s.asr_provider == AsrProvider::Gemini && s.llm_provider == LlmProvider::Gemini {
+                ui.add_space(4.0);
+                banner(ui, BannerKind::Success, "Gemini nas duas etapas: o áudio é transcrito e formatado numa única chamada (mais rápido).");
+            }
+            let st = self.shared.settings.clone();
+            test_row(ui, &self.test_llm, "Testar formatação", move || providers::test_llm(&st.read().clone()));
+        });
+        ui.add_space(12.0);
+
+        // --- Chaves salvas
+        card(ui, |ui| {
+            section_title(ui, icon::KEY, "Chaves de API");
+            let s = self.settings();
+            for (id, name, url) in KEY_LINKS {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).color(p.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if s.has_secret(id) {
+                            if ghost_button(ui, Some(icon::DELETE), "Remover").clicked() {
+                                self.edit(&ctx, |x| x.set_secret(id, ""));
+                            }
+                            ui.label(RichText::new("salva").color(p.success));
+                            ui.label(icon_text(icon::CHECK, 12.0, p.success));
+                        } else {
+                            if ui.link("Obter chave").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(url));
+                            }
+                            ui.label(RichText::new("não configurada").color(p.text_muted));
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn key_row(&mut self, ui: &mut egui::Ui, key_id: &'static str, optional: bool) {
+        if key_id.is_empty() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        let has = self.settings().has_secret(key_id);
+        let link = KEY_LINKS.iter().find(|(id, _, _)| *id == key_id).map(|(_, _, u)| *u);
+        let desc = if optional { "Opcional para servidores locais." } else { "Cifrada e guardada só neste computador." };
+        setting_row(ui, "Chave de API", desc, |ui| {
+            if has && !self.key_inputs.contains_key(key_id) {
+                if ghost_button(ui, None, "Alterar").clicked() {
+                    self.key_inputs.insert(key_id, String::new());
+                }
+                ui.label(RichText::new("••••••••  salva").color(p.success));
+            } else {
+                let mut save = false;
+                if primary_button(ui, "Salvar").clicked() {
+                    save = true;
+                }
+                let buf = self.key_inputs.entry(key_id).or_default();
+                let r = ui.add(TextEdit::singleline(buf).password(true).hint_text("cole a chave aqui").desired_width(200.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+                if save {
+                    let value = self.key_inputs.remove(key_id).unwrap_or_default();
+                    if !value.trim().is_empty() {
+                        self.edit(&ctx, |x| x.set_secret(key_id, &value));
+                    }
+                }
+                if let Some(url) = link {
+                    if ui.link("Obter chave").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------- Configurações
+
+    fn page_settings(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        page_header(ui, "Configurações", "");
+        let s = self.settings();
+
+        card(ui, |ui| {
+            section_title(ui, icon::SUN, "Aparência");
+            let mut theme = s.theme;
+            setting_row(ui, "Tema", "Siga o Windows ou escolha manualmente.", |ui| {
+                segmented(
+                    ui,
+                    &mut theme,
+                    &[(ThemeChoice::System, icon::SYSTEM, "Sistema"), (ThemeChoice::Light, icon::SUN, "Claro"), (ThemeChoice::Dark, icon::MOON, "Escuro")],
+                );
+            });
+            if theme != s.theme {
+                self.edit(&ctx, |x| x.theme = theme);
+            }
+        });
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, icon::KEYBOARD, "Atalhos");
+            for (target, title, desc) in [
+                (HotkeyTarget::Dictate, "Ditar", "Segure para falar; solte para inserir. Toque rápido = mãos-livres."),
+                (HotkeyTarget::Command, "Modo comando", "Edite o texto selecionado por voz (\"deixe mais formal\", \"traduza para inglês\")."),
+            ] {
+                let keys = if target == HotkeyTarget::Dictate { s.hotkey_dictate.clone() } else { s.hotkey_command.clone() };
+                setting_row(ui, title, desc, |ui| {
+                    if self.capturing == Some(target) {
+                        if ghost_button(ui, None, "Cancelar").clicked() {
+                            hotkey::cancel_capture();
+                            self.capturing = None;
+                        }
+                        ui.label(RichText::new("Pressione a nova combinação…").color(p.accent));
+                    } else {
+                        if ghost_button(ui, Some(icon::KEYBOARD), "Alterar").clicked() {
+                            self.capturing = Some(target);
+                            self.shared.status.lock().captured_hotkey = None;
+                            hotkey::begin_capture();
+                        }
+                        keycaps(ui, &keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                    }
+                });
+            }
+            let mut tap = s.tap_to_lock;
+            setting_row(ui, "Toque rápido ativa mãos-livres", "Um toque no atalho começa a gravar; outro toque termina.", |ui| {
+                toggle(ui, &mut tap);
+            });
+            if tap != s.tap_to_lock {
+                self.edit(&ctx, |x| x.tap_to_lock = tap);
+            }
+            let mut max = s.max_recording_secs;
+            setting_row(ui, "Duração máxima", "A gravação é encerrada automaticamente.", |ui| {
+                ui.add(egui::Slider::new(&mut max, 30..=1200).suffix(" s"));
+            });
+            if max != s.max_recording_secs {
+                self.edit(&ctx, |x| x.max_recording_secs = max);
+            }
+        });
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, icon::MIC, "Voz e idioma");
+            let mut mic = s.microphone.clone();
+            setting_row(ui, "Microfone", "", |ui| {
+                if icon_button(ui, icon::REFRESH, "Atualizar lista").clicked() {
+                    self.devices = audio::list_input_devices();
+                }
+                egui::ComboBox::from_id_salt("mic")
+                    .selected_text(mic.clone().unwrap_or_else(|| "Padrão do Windows".into()))
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut mic, None, "Padrão do Windows");
+                        for d in &self.devices {
+                            ui.selectable_value(&mut mic, Some(d.clone()), d);
+                        }
+                    });
+            });
+            if mic != s.microphone {
+                self.edit(&ctx, |x| x.microphone = mic);
+            }
+            let langs = [
+                ("auto", "Detectar automaticamente"),
+                ("pt", "Português"),
+                ("en", "English"),
+                ("es", "Español"),
+                ("fr", "Français"),
+                ("de", "Deutsch"),
+                ("it", "Italiano"),
+                ("ja", "日本語"),
+                ("zh", "中文"),
+            ];
+            let mut lang = s.language.clone();
+            setting_row(ui, "Idioma principal", "Ajuda o reconhecimento; você pode misturar idiomas no modo automático.", |ui| {
+                let current = langs.iter().find(|(c, _)| *c == lang).map(|(_, n)| *n).unwrap_or("Personalizado");
+                egui::ComboBox::from_id_salt("lang").selected_text(current).width(260.0).show_ui(ui, |ui| {
+                    for (code, name) in langs {
+                        ui.selectable_value(&mut lang, code.to_string(), name);
+                    }
+                });
+            });
+            if lang != s.language {
+                self.edit(&ctx, |x| x.language = lang);
+            }
+            let mut method = s.insert_method;
+            setting_row(ui, "Como inserir o texto", "Colar é instantâneo e preserva sua área de transferência. Digitar funciona em apps que bloqueiam colagem.", |ui| {
+                segmented(ui, &mut method, &[(InsertMethod::Paste, icon::COPY, "Colar"), (InsertMethod::Type, icon::KEYBOARD, "Digitar")]);
+            });
+            if method != s.insert_method {
+                self.edit(&ctx, |x| x.insert_method = method);
+            }
+        });
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, icon::SHIELD, "Privacidade");
+            let mut use_ctx = s.use_context;
+            setting_row(
+                ui,
+                "Usar contexto da tela",
+                "Envia à IA o nome do app, o título da janela e o texto ao redor do cursor para acertar nomes e o tom. Campos de senha nunca são lidos.",
+                |ui| {
+                    toggle(ui, &mut use_ctx);
+                },
+            );
+            if use_ctx != s.use_context {
+                self.edit(&ctx, |x| x.use_context = use_ctx);
+            }
+            let mut keep = s.keep_last_audio;
+            setting_row(ui, "Guardar a última gravação", "Permite reenviar o áudio se a internet falhar.", |ui| {
+                toggle(ui, &mut keep);
+            });
+            if keep != s.keep_last_audio {
+                self.edit(&ctx, |x| x.keep_last_audio = keep);
+            }
+            setting_row(ui, "Pasta de dados", "Configurações, histórico e logs.", |ui| {
+                if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(crate::settings::data_dir()).spawn();
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, icon::SETTINGS, "Sistema");
+            let mut auto = s.autostart;
+            setting_row(ui, "Iniciar com o Windows", "Abre minimizado na bandeja do sistema.", |ui| {
+                toggle(ui, &mut auto);
+            });
+            if auto != s.autostart {
+                self.edit(&ctx, |x| x.autostart = auto);
+            }
+            setting_row(ui, "Versão", "", |ui| {
+                ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(p.text_muted));
+            });
+        });
+    }
+}
+
+fn model_picker(ui: &mut egui::Ui, id: &str, model: &mut String, suggestions: &[&str]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        egui::ComboBox::from_id_salt(id).selected_text("").width(28.0).show_ui(ui, |ui| {
+            for m in suggestions {
+                if ui.selectable_label(model == m, *m).clicked() {
+                    *model = m.to_string();
+                }
+            }
+        });
+        ui.add(TextEdit::singleline(model).desired_width(226.0));
+    });
+}
+
+fn test_row(ui: &mut egui::Ui, slot: &TestSlot, label: &str, run: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
+    let p = palette(ui.ctx());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let busy = matches!(&*slot.lock(), Some(Err(e)) if e == "…");
+        if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(p.text))).clicked() {
+            *slot.lock() = Some(Err("…".into()));
+            let slot = slot.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let r = run().map_err(|e| format!("{e:#}"));
+                *slot.lock() = Some(r);
+                ctx.request_repaint();
+            });
+        }
+        match &*slot.lock() {
+            Some(Err(e)) if e == "…" => {
+                ui.spinner();
+                ui.label(RichText::new("testando…").color(p.text_muted));
+            }
+            Some(Ok(msg)) => {
+                ui.label(icon_text(icon::CHECK, 13.0, p.success));
+                ui.add(egui::Label::new(RichText::new(msg).color(p.success).size(13.0)).wrap());
+            }
+            Some(Err(e)) => {
+                ui.label(icon_text(icon::WARNING, 13.0, p.danger));
+                ui.add(egui::Label::new(RichText::new(e).color(p.danger).size(13.0)).wrap());
+            }
+            None => {}
+        }
+    });
+}
+
+fn fmt_num(n: i64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn fmt_minutes(m: f64) -> String {
+    if m >= 60.0 { format!("{:.1} h", m / 60.0) } else { format!("{:.0} min", m) }
+}
