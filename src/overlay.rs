@@ -91,6 +91,8 @@ impl Overlay {
 /// Mensagem enviada por uma segunda instância do app pedindo para mostrar a janela.
 pub const WM_SHOW_REQUEST: u32 = 0x8000 + 1; // WM_APP + 1
 pub static SHOW_REQUEST: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+/// Chamado quando o instalador pede para o app fechar (`install::WM_QUIT_REQUEST`).
+pub static QUIT_REQUEST: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
 const BASE_W: f32 = 520.0;
 const BASE_H: f32 = 140.0;
@@ -105,6 +107,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     if msg == WM_SHOW_REQUEST {
         if let Some(f) = SHOW_REQUEST.get() {
+            f();
+        }
+        return LRESULT(0);
+    }
+    if msg == crate::install::WM_QUIT_REQUEST {
+        if let Some(f) = QUIT_REQUEST.get() {
             f();
         }
         return LRESULT(0);

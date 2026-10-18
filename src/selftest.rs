@@ -336,6 +336,10 @@ pub fn run(args: &[String]) -> i32 {
         chatgpt_lab();
     }
 
+    if args.iter().any(|a| a == "install") {
+        ok &= step("Instalação em pasta de teste", crate::install::selftest());
+    }
+
     if args.iter().any(|a| a == "eval") {
         ok &= eval_formatting(args);
     }

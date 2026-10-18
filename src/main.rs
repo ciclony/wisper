@@ -10,6 +10,7 @@ mod gfx;
 mod history;
 mod hotkey;
 mod insert;
+mod install;
 mod keys;
 mod local;
 mod livefmt;
@@ -96,10 +97,19 @@ fn main() -> eframe::Result<()> {
     if args.first().map(String::as_str) == Some("--selftest-engine") {
         std::process::exit(selftest::engine_e2e());
     }
+    if args.first().map(String::as_str) == Some("--install") {
+        std::process::exit(install::run_install());
+    }
+    if args.first().map(String::as_str) == Some("--uninstall") {
+        std::process::exit(install::run_uninstall(args.iter().any(|a| a == "--quiet")));
+    }
+    if install::is_setup_exe() {
+        std::process::exit(install::run_setup());
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Uma única instância (o hook global e a bandeja não podem duplicar).
-        let _mutex = CreateMutexW(None, true, w!("Local\\WisperDictationApp"));
+        let _mutex = CreateMutexW(None, true, install::INSTANCE_MUTEX);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Já está aberto (talvez só na bandeja): pede à instância existente para aparecer.
             if let Ok(h) = FindWindowW(w!("WisperOverlay"), None) {
@@ -111,6 +121,7 @@ fn main() -> eframe::Result<()> {
     }
     init_logging();
     log::info!("Wisper {} iniciando", env!("CARGO_PKG_VERSION"));
+    install::cleanup_old();
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let settings = Settings::load();
@@ -191,6 +202,11 @@ fn main() -> eframe::Result<()> {
             let (tx, c) = (tray_tx.clone(), ctx.clone());
             let _ = overlay::SHOW_REQUEST.set(Box::new(move || {
                 let _ = tx.send(TrayMsg::Show);
+                c.request_repaint();
+            }));
+            let (tx, c) = (tray_tx.clone(), ctx.clone());
+            let _ = overlay::QUIT_REQUEST.set(Box::new(move || {
+                let _ = tx.send(TrayMsg::Quit);
                 c.request_repaint();
             }));
             let (tx, c) = (tray_tx, ctx.clone());

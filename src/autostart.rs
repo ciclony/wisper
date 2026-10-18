@@ -6,9 +6,17 @@ use windows::core::{HSTRING, w};
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 pub fn set(enabled: bool) {
+    let exe = if enabled { std::env::current_exe().ok() } else { None };
+    if enabled && exe.is_none() {
+        return;
+    }
+    set_path(exe.as_deref());
+}
+
+/// Liga apontando para `exe`, ou desliga com `None`.
+pub fn set_path(exe: Option<&std::path::Path>) {
     unsafe {
-        if enabled {
-            let Ok(exe) = std::env::current_exe() else { return };
+        if let Some(exe) = exe {
             let value = format!("\"{}\" --minimized", exe.display());
             let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = RegSetKeyValueW(

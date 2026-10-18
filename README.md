@@ -71,10 +71,11 @@ Como nos dois apps analisados, o áudio sai do computador **enquanto você fala*
 | Whisper local, Groq, servidor compatível | **Trechos nas pausas**: um detector de voz corta o áudio em pausas de 0,5 s (trechos de 6 a 25 s), e cada trecho é transcrito enquanto você continua falando | só o último trecho |
 
 - Se o streaming falhar (rede, cota, servidor), o ditado não se perde: o app transcreve a gravação completa do jeito normal.
+- **Reserva para servidor atrasado** (Gemini Live, OpenAI Realtime): se o texto final não chega em 1,5 s depois de soltar a tecla, a gravação inteira passa a ser transcrita em paralelo e vale o que chegar primeiro. Antes o app esperava até 5 s antes de tentar de novo.
 - Trechos sem voz não são enviados, o que evita que o Whisper "invente" texto no silêncio.
 - **Opus**: nos envios de arquivo para a nuvem (OpenAI, Groq e Gemini), o áudio vai em Ogg Opus a 24 kbit/s. A [libopus](https://opus-codec.org) 1.5.2 oficial está em `third_party/opus` e é compilada pelo `build.rs` com o compilador C do próprio Rust, sem CMake, com as rotinas SSE4.1/AVX2 escolhidas em tempo de execução conforme o processador (~3 ms por segundo de áudio). Se o servidor recusar o formato, o app reenvia em WAV. A IA local sempre recebe o áudio original.
 - As opções ficam em **Configurações → Voz e idioma** e vêm ligadas.
-- **Texto na tela durante a fala**: a barra flutuante mostra, num balão acima dela, o fim do que já foi reconhecido (texto provisório do Gemini Live ou trechos já transcritos).
+- **Texto na tela durante a fala**: a barra flutuante mostra, num balão acima dela, o fim do que já foi reconhecido (texto provisório do Gemini Live ou trechos já transcritos). Com o Whisper local, o trecho em andamento também é transcrito a cada ~1 s só para essa prévia (rápido e sem custo na GPU); o texto que vale continua sendo o do trecho inteiro.
 
 ### Formatação mais rápida
 
@@ -98,6 +99,15 @@ Medido na RTX 5070 Ti, com fala simulada em tempo real, contando a partir do mom
 | Whisper local + Gemma 12B, 16 s com autocorreção | — | — | **0,39 s** |
 | Whisper local + ChatGPT, 69 s | 4–5 s | — | **1,0 s** |
 | Opus, 69 s de áudio | WAV 2.158 KB | 165 KB | 165 KB em **0,2 s** (SSE4.1/AVX2) |
+
+**Avaliação da formatação** (`--selftest eval`, 17 casos difíceis em `tools/eval/casos.json`: autocorreções, "não" e "quer dizer" que não são correção, listas, vícios, gagueira, perguntas, pedidos que não devem ser executados, inglês e nomes próprios):
+
+| Modelo de formatação | Casos certos | Tempo médio |
+|---|---|---|
+| Gemma 12B (local) | **17/17** | 0,73 s (0,3 s sem o primeiro, que carrega o modelo) |
+| ChatGPT (gpt-6-luna) | **17/17** | 2,3 s |
+| Gemini Flash-Lite | 16/16 (o 17.º bateu no limite por minuto do plano gratuito) | 0,71 s |
+| Gemma E2B (local) | 12/17: não aplica autocorreções, não quebra "primeiro… segundo…" em lista, esquece o "?" | 0,64 s |
 
 Nas 41 transcrições reais do histórico, a formatação com o Gemma E2B caiu de 1,5 s para **0,38 s** em média, sem as saídas quebradas que o raciocínio produzia em textos longos.
 
@@ -128,6 +138,17 @@ A OpenAI **não permite transcrição de áudio** pelo plano, então o ChatGPT �
 
 As chaves e os tokens são cifrados com **DPAPI** (vinculados ao seu usuário do Windows) e ficam só em `%APPDATA%\Wisper\settings.json`.
 
+## Instalação
+
+`tools\package.ps1` gera `dist\Wisper-Setup-<versão>.exe` (o próprio `wisper.exe`; com "setup" no nome ele vira instalador). Como no Discord e no Slack, não há assistente nem pedido de administrador:
+
+- instala em `%LOCALAPPDATA%\Programs\Wisper`, cria o atalho no menu Iniciar, registra o app em **Configurações → Aplicativos instalados** (com versão, ícone e tamanho) e abre o Wisper;
+- rodar uma versão nova do instalador **atualiza**: pede para o Wisper aberto fechar e, se o arquivo ainda estiver em uso, troca-o mesmo assim (o antigo é apagado na próxima abertura);
+- **Desinstalar** (pelo Windows, ou `wisper.exe --uninstall`) pergunta se deve apagar também configurações, histórico e modelos baixados; `--uninstall --quiet` mantém os dados sem perguntar. `wisper.exe --install` instala sem abrir o app;
+- o ícone e as informações de versão vão dentro do `.exe`, gerados pelo `build.rs` a partir do mesmo desenho do ícone da janela (sem `rc.exe`).
+
+Sem assinatura digital, o Windows SmartScreen avisa "app não reconhecido" na primeira execução de quem baixar o instalador (**Mais informações → Executar assim mesmo**). Atualização automática ainda não existe: precisa de um endereço público para publicar as versões.
+
 ## Como compilar e usar
 
 Requisitos: Rust estável (MSVC) e Windows 10/11.
@@ -149,6 +170,7 @@ engine.rs      máquina de estados: Ocioso → Gravando → Processando → Inse
 hotkey.rs      hook WH_KEYBOARD_LL em thread própria (mascara o Win, ignora o AltGr "fantasma")
 audio.rs       cpal/WASAPI → mono → 16 kHz PCM16/WAV; thread dedicada com timeout e auto-recuperação; leitura ao vivo
 stream.rs      transcrição durante a fala: Gemini Live e OpenAI Realtime (WebSocket) ou trechos nas pausas
+livefmt.rs     formatação durante a fala, grupo a grupo, refeita quando o trecho seguinte corrige o anterior
 opus.rs        libopus (third_party/opus, compilada pelo build.rs) + empacotamento Ogg Opus
 context.rs     app/título via Win32 + texto ao redor/seleção via UI Automation (COM)
 providers.rs   OpenAI/Groq/compatíveis (multipart + chat), Gemini (multimodal), Claude (Messages API)
@@ -160,6 +182,7 @@ insert.rs      snapshot do clipboard (todos os formatos HGLOBAL) → Ctrl+V via 
 overlay.rs     barra flutuante: janela em camadas, WS_EX_NOACTIVATE, renderizada por SDF (gfx.rs)
 history.rs     SQLite (rusqlite, bundled)
 settings.rs    configurações JSON + segredos DPAPI (keys.rs)
+install.rs     instalador por usuário (Wisper-Setup.exe), atualização e desinstalação
 ui/            janela principal (egui): tema, componentes e páginas
 selftest.rs    autotestes de desenvolvimento
 ```
@@ -193,6 +216,8 @@ $env:WISPER_WS_TRACE=1; .\target\debug\wisper.exe --selftest real asr=OpenAI too
 .\target\debug\wisper.exe --selftest chatgpt-flow     # callback OAuth simulado (use WISPER_NO_BROWSER=1)
 .\target\debug\wisper.exe --selftest history n=20 out=replay.txt   # refaz a formatação das últimas transcrições reais ("think=on|off" força o raciocínio do modelo local)
 .\target\debug\wisper.exe --selftest chatgpt-lab      # latência do ChatGPT por nível de raciocínio
+.\target\release\wisper.exe --selftest eval localllm=gemma-4-12b   # avaliação da formatação (aceita llm=, llmmodel=, localllm=, think=on|off, casos=arquivo.json)
+.\target\debug\wisper.exe --selftest install          # instala, atualiza e desinstala numa pasta e chave de teste
 .\target\debug\wisper.exe --selftest autostart mic-each hook
 ```
 
@@ -202,7 +227,8 @@ $env:WISPER_WS_TRACE=1; .\target\debug\wisper.exe --selftest real asr=OpenAI too
   - `WISPER_DATA_DIR`: outra pasta de dados;
   - `WISPER_TEST_AUDIO=arquivo.wav`: injeta a fala em tempo real, sem abrir o microfone;
   - `WISPER_TEST_TONE=1`: injeta um tom sintético;
-  - `WISPER_NO_BROWSER=1`: não abre o navegador no login.
+  - `WISPER_NO_BROWSER=1`: não abre o navegador no login;
+  - `WISPER_INSTALL_TEST_ROOT=pasta`: o instalador usa essa pasta e a chave `Uninstall\WisperTest`, não fecha o Wisper aberto e não abre o app (vale também no release).
 
 Verificado de ponta a ponta no app real:
 - Ditado e modo comando com a IA local, inserindo em outra janela.
@@ -220,11 +246,11 @@ Verificado de ponta a ponta no app real:
 ## Limitações conhecidas e próximos passos
 
 - **OpenAI Realtime**: o servidor real aceitou a conexão, a chave e a configuração da sessão (taxa, modelo e vocabulário são validados antes da cobrança), mas recusou transcrever porque a conta está sem créditos. Falta ver uma transcrição de volta.
-- **Gemini Live às vezes se atrasa**: em 2 de cerca de 15 ditados de teste o servidor fica para trás do tempo real e não fecha o turno. O app espera 5 s e transcreve a gravação inteira.
+- **Gemini Live às vezes se atrasa**: em 2 de cerca de 15 ditados de teste o servidor ficou para trás do tempo real. A transcrição de reserva começa 1,5 s depois de soltar a tecla; nesses casos o texto sai em ~2–3 s em vez de < 1 s.
 - **Gemma E2B e autocorreções**: mesmo pensando, o modelo pequeno às vezes não aplica a autocorreção ("amanhã, quer dizer, sexta"). O Gemma 12B acerta e, com a formatação durante a fala, ficou rápido.
 - **Aprender com as correções**: observar o campo após colar e sugerir palavras para o dicionário.
-- **Fallback entre provedores**: se um passar do tempo limite, tentar outro, em "corrida".
 - **Esc durante o processamento**: hoje não interrompe; só cancela a gravação.
-- **Interface**: só em português; sons de início e fim e um instalador (MSI/MSIX) ainda não existem.
+- **Interface**: só em português; sons de início e fim ainda não existem.
+- **Distribuição**: falta assinatura digital (certificado de assinatura de código) e atualização automática (endereço público para as versões).
 - **Login com ChatGPT**: testado até a troca do código; o login final com uma conta real depende do usuário. A OpenAI descreve esse acesso como *preview* para apps open-source/locais.
 - **Microfone**: se o serviço de áudio do Windows travar (visto com headsets sem fio), o app não congela e explica o problema, mas o ditado só volta depois de reconectar o dispositivo ou reiniciar o serviço "Áudio do Windows".
