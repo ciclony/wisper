@@ -390,14 +390,16 @@ pub fn process(
     if let Some(mut l) = live {
         let label = l.label.clone();
         let formatter = l.formatter.take();
-        match l.finish() {
-            Ok(text) => {
+        let hint = prompts::asr_hint(settings, ctx);
+        let input = AsrInput { wav, language, prompt: &hint };
+        match finish_live(settings, l, &input) {
+            Ok(Some(Live::Stream(text))) => {
                 live_format = formatter;
                 streamed = Some((label, text));
             }
-            // Sem créditos ou chave recusada: a gravação inteira falharia do mesmo jeito.
-            Err(e) if e.downcast_ref::<providers::AccountProblem>().is_some() => return Err(e),
-            Err(_) => log::info!("transcrevendo a gravação completa"),
+            Ok(Some(Live::Backup(text))) => streamed = Some((format!("{asr_label} (reserva)"), text)),
+            Ok(None) => log::info!("transcrevendo a gravação completa"),
+            Err(e) => return Err(e),
         }
     }
 
@@ -476,6 +478,59 @@ pub fn process(
         text = fix_leading_space(&ctx.before, &text);
     }
     Ok(Some(Processed { raw, text, warning, single_pass, asr_label }))
+}
+
+/// Se o texto final do streaming em tempo real não chegou até aqui, o servidor está para
+/// trás (às vezes fica segundos atrás do tempo real): a gravação inteira passa a ser
+/// transcrita em paralelo e vale o que chegar primeiro.
+const BACKUP_AFTER: Duration = Duration::from_millis(1500);
+
+enum Live {
+    Stream(String),
+    /// Transcrição da gravação inteira, que chegou antes do streaming.
+    Backup(String),
+}
+
+/// Espera o texto do streaming. `Ok(None)`: o streaming falhou antes da reserva começar
+/// e o chamador transcreve a gravação inteira como sempre.
+fn finish_live(settings: &Settings, live: PendingStream, input: &AsrInput) -> anyhow::Result<Option<Live>> {
+    let is_account = |e: &anyhow::Error| e.downcast_ref::<providers::AccountProblem>().is_some();
+    let realtime = live.realtime();
+    let label = live.label.clone();
+    let (tx, rx) = unbounded::<(bool, anyhow::Result<String>)>();
+    let stream_tx = tx.clone();
+    std::thread::Builder::new().name("stream-finish".into()).spawn(move || {
+        let _ = stream_tx.send((true, live.finish()));
+    })?;
+    let first = if realtime { rx.recv_timeout(BACKUP_AFTER).ok() } else { rx.recv().ok() };
+    match first {
+        Some((_, Ok(text))) => return Ok(Some(Live::Stream(text))),
+        // Sem créditos ou chave recusada: a gravação inteira falharia do mesmo jeito.
+        Some((_, Err(e))) if is_account(&e) => return Err(e),
+        Some((_, Err(_))) => return Ok(None),
+        None => {}
+    }
+    log::info!("{label} demorando; transcrevendo a gravação completa em paralelo");
+    let (settings, wav, language, prompt) =
+        (settings.clone(), input.wav.to_vec(), input.language.map(String::from), input.prompt.to_string());
+    std::thread::Builder::new().name("asr-backup".into()).spawn(move || {
+        let input = AsrInput { wav: &wav, language: language.as_deref(), prompt: &prompt };
+        let _ = tx.send((false, providers::transcribe(&settings, &input)));
+    })?;
+    let mut last_err = None;
+    for _ in 0..2 {
+        match rx.recv() {
+            Ok((true, Ok(text))) => return Ok(Some(Live::Stream(text))),
+            Ok((false, Ok(text))) => {
+                log::info!("a transcrição de reserva chegou antes do {label}");
+                return Ok(Some(Live::Backup(text)));
+            }
+            Ok((_, Err(e))) if is_account(&e) => return Err(e),
+            Ok((_, Err(e))) => last_err = Some(e),
+            Err(_) => break,
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("transcrição interrompida")))
 }
 
 /// O reconhecedor já entregou o texto pronto? O Gemini Live no modo SMART pontua, tira
@@ -656,5 +711,93 @@ mod tests {
         assert_eq!(fix_leading_space("Olá ", "mundo"), "mundo");
         assert_eq!(fix_leading_space("", "mundo"), "mundo");
         assert_eq!(fix_leading_space("(", "mundo"), "mundo");
+    }
+
+    /// Streaming que só entrega o texto depois de `delay`.
+    struct Slow(Duration, &'static str);
+
+    impl crate::stream::AsrStream for Slow {
+        fn push(&mut self, _: &[f32]) {}
+        fn finish(self: Box<Self>) -> anyhow::Result<String> {
+            std::thread::sleep(self.0);
+            Ok(self.1.into())
+        }
+    }
+
+    /// Servidor de transcrição falso (uma requisição).
+    fn fake_asr(text: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut tcp, _)) = listener.accept() else { return };
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            // Lê cabeçalhos e corpo (Content-Length).
+            loop {
+                let n = tcp.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let head = String::from_utf8_lossy(&req);
+                if let Some(end) = head.find("\r\n\r\n") {
+                    let len = head[..end]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = format!(r#"{{"text":"{text}"}}"#);
+            let _ = write!(tcp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        url
+    }
+
+    fn settings_with(url: String) -> Settings {
+        let mut s = Settings::default();
+        s.asr_provider = AsrProvider::Custom;
+        s.custom_asr_url = url;
+        s
+    }
+
+    fn wav() -> Vec<u8> {
+        crate::audio::Recording { samples: vec![0.0; 1600], duration_ms: 100, peak: 1.0 }.to_wav()
+    }
+
+    #[test]
+    fn slow_realtime_stream_loses_to_backup() {
+        let s = settings_with(fake_asr("reserva"));
+        let wav = wav();
+        let input = AsrInput { wav: &wav, language: None, prompt: "" };
+        let live = PendingStream::new(Box::new(Slow(Duration::from_secs(4), "streaming")), "Gemini Live:x".into());
+        let t0 = Instant::now();
+        let r = finish_live(&s, live, &input).unwrap();
+        assert!(matches!(r, Some(Live::Backup(ref t)) if t == "reserva"));
+        assert!(t0.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn fast_realtime_stream_wins() {
+        let s = settings_with(fake_asr("reserva"));
+        let wav = wav();
+        let input = AsrInput { wav: &wav, language: None, prompt: "" };
+        let live = PendingStream::new(Box::new(Slow(Duration::from_millis(100), "streaming")), "Gemini Live:x".into());
+        let r = finish_live(&s, live, &input).unwrap();
+        assert!(matches!(r, Some(Live::Stream(ref t)) if t == "streaming"));
+    }
+
+    #[test]
+    fn chunked_stream_has_no_backup() {
+        // Os trechos nas pausas não têm reserva: o servidor falso nem é chamado.
+        let s = settings_with("http://127.0.0.1:9/v1".into());
+        let wav = wav();
+        let input = AsrInput { wav: &wav, language: None, prompt: "" };
+        let live = PendingStream::new(Box::new(Slow(Duration::from_millis(1800), "trechos")), "Local (trechos):x".into());
+        let r = finish_live(&s, live, &input).unwrap();
+        assert!(matches!(r, Some(Live::Stream(ref t)) if t == "trechos"));
     }
 }

@@ -303,6 +303,32 @@ pub fn gemini_audio(settings: &Settings, wav: &[u8], system: &str, user: &str) -
     }
 }
 
+/// Mensagem para o limite de uso (429) do Gemini: o limite por minuto passa sozinho em
+/// segundos; o diário só no dia seguinte, e aí vale trocar de modelo ou de provedor.
+fn gemini_quota_message(model: &str, body: &str) -> String {
+    let free = if body.contains("free_tier") || body.contains("FreeTier") { "gratuito " } else { "" };
+    if body.contains("PerMinute") {
+        let wait = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/details")?.as_array()?.iter().find_map(|d| d["retryDelay"].as_str().map(String::from))
+            })
+            .and_then(|d| d.trim_end_matches('s').parse::<f64>().ok())
+            .map(|s| format!(" em {} s", s.ceil() as u64))
+            .unwrap_or_else(|| " em alguns segundos".into());
+        return format!(
+            "muitos pedidos ao Gemini em pouco tempo (limite por minuto do plano {free}do modelo {model}). Tente de novo{wait}."
+        );
+    }
+    let alternative = if model.contains("flash-lite") {
+        "use o Whisper local".to_string()
+    } else {
+        "troque o modelo (ex.: gemini-flash-lite-latest) ou use o Whisper local".to_string()
+    };
+    let when = if body.contains("PerDay") { " por hoje. Até lá" } else { ". Por enquanto" };
+    format!("o limite {free}de uso do Gemini para o modelo {model} acabou{when}, {alternative} em \"Contas e IA\".")
+}
+
 fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<String> {
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
     let send = |body: &Value| {
@@ -321,6 +347,12 @@ fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<Strin
     if resp.status() == reqwest::StatusCode::BAD_REQUEST {
         resp = send(body)?;
     }
+    // "Alta demanda" (503) costuma passar na hora: uma nova tentativa antes de desistir.
+    if resp.status().is_server_error() {
+        log::warn!("Gemini respondeu {}; tentando de novo", resp.status());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        resp = send(&tuned)?;
+    }
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
@@ -329,11 +361,7 @@ fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<Strin
             err = err.context("chave do Gemini inválida — confira em \"Contas e IA\"");
         }
         if status.as_u16() == 429 {
-            let free = text.contains("free_tier");
-            return Err(anyhow!(
-                "a cota {}do Gemini para o modelo {model} acabou. Troque o modelo (ex.: gemini-flash-lite-latest) ou use o Whisper local em \"Contas e IA\".",
-                if free { "gratuita " } else { "" }
-            ));
+            return Err(anyhow!(gemini_quota_message(model, &text)));
         }
         return Err(err);
     }
@@ -509,4 +537,21 @@ pub fn test_llm(settings: &Settings) -> anyhow::Result<String> {
         out.chars().take(40).collect::<String>(),
         settings.llm_model()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_quota_messages() {
+        let minute = r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"22.5s"}]}}"#;
+        let m = gemini_quota_message("gemini-flash-lite-latest", minute);
+        assert!(m.contains("limite por minuto do plano gratuito") && m.ends_with("em 23 s."), "{m}");
+        let day = r#"{"error":{"details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#;
+        let m = gemini_quota_message("gemini-flash-lite-latest", day);
+        assert!(m.contains("por hoje") && m.contains("use o Whisper local") && !m.contains("ex.:"), "{m}");
+        let m = gemini_quota_message("gemini-3-flash", day);
+        assert!(m.contains("ex.: gemini-flash-lite-latest"), "{m}");
+    }
 }

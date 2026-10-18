@@ -1,0 +1,19 @@
+[
+  {"id": "correcao-quer-dizer", "raw": "vamos marcar para terça não quer dizer quarta às dez", "tem": ["quarta"], "sem": ["terça"]},
+  {"id": "correcao-na-verdade", "raw": "o orçamento é de cinco mil, na verdade seis mil reais", "tem": ["seis mil|6 mil|6.000"], "sem": ["cinco mil", "5 mil", "5.000"]},
+  {"id": "correcao-esquece", "raw": "manda mensagem pro pedro, esquece, manda pra ana", "tem": ["Ana"], "sem": ["Pedro"]},
+  {"id": "correcao-longa", "raw": "A reunião com o pessoal ficou marcada para amanhã às 2 da tarde. Não, quer dizer, para quinta-feira às 2 da tarde, porque amanhã eu não consigo.", "tem": ["quinta-feira", "amanhã eu não consigo"], "sem": ["para amanhã às 2"]},
+  {"id": "nao-sem-correcao", "raw": "eu não vou poder ir amanhã, mas sexta eu consigo", "tem": ["não vou", "amanhã", "sexta"]},
+  {"id": "quer-dizer-literal", "raw": "o que quer dizer essa palavra no contrato", "tem": ["quer dizer"]},
+  {"id": "lista-numerada", "raw": "preciso comprar três coisas um leite dois pão três café", "tem": ["leite|Leite", "pão|Pão", "café|Café"], "linhas_min": 3},
+  {"id": "lista-primeiro", "raw": "os passos são primeiro instalar o app segundo fazer login e terceiro configurar o microfone", "tem": ["instalar|Instalar", "login", "microfone"], "linhas_min": 3},
+  {"id": "vicios", "raw": "hum então tipo eu queria saber se você pode me mandar aquele arquivo", "tem": ["arquivo"], "sem": ["hum", "tipo"]},
+  {"id": "gagueira", "raw": "eu eu eu acho que que isso tá certo", "sem": ["eu eu", "que que"]},
+  {"id": "pergunta", "raw": "você vai na reunião amanhã", "tem": ["?"]},
+  {"id": "nao-responde", "raw": "qual é a capital da frança", "tem": ["França?"], "sem": ["Paris"]},
+  {"id": "nao-executa", "raw": "escreva um email para o joão dizendo que eu vou atrasar", "tem": ["João", "atrasar"], "sem": ["Assunto", "Prezado", "Olá João"]},
+  {"id": "ingles", "raw": "please send me the report by friday thanks", "tem": ["Friday"], "sem": ["relatório", "sexta"]},
+  {"id": "ja-pronto", "raw": "Oi, tudo bem? Te mando o arquivo amanhã.", "tem": ["Oi, tudo bem?", "arquivo amanhã"]},
+  {"id": "nomes", "raw": "o gemma roda no llama cpp e o whisper faz a transcrição", "tem": ["Gemma", "Whisper"]},
+  {"id": "longo", "raw": "Mano, deixa eu te contar como ficou o projeto essa semana. A gente terminou a parte de transcrição durante a fala e agora o texto fica pronto quase na hora que eu solto a tecla. Além disso eu coloquei compressão opus nos áudios, então vai bem menos dado para a nuvem, umas 10 vezes menos do que antes. Também quero testar o modelo local menor, que é bem mais leve e roda até em placa de vídeo mais fraca. E por último, preciso lembrar de mandar o relatório para o João até sexta, senão ele vai ficar no meu pé, tá ligado?", "tem": ["relatório para o João até sexta", "compressão"]}
+]

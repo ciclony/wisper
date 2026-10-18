@@ -336,6 +336,10 @@ pub fn run(args: &[String]) -> i32 {
         chatgpt_lab();
     }
 
+    if args.iter().any(|a| a == "eval") {
+        ok &= eval_formatting(args);
+    }
+
     if args.iter().any(|a| a == "history") {
         ok &= replay_history(args);
     }
@@ -343,10 +347,8 @@ pub fn run(args: &[String]) -> i32 {
     if ok { 0 } else { 1 }
 }
 
-/// Testes com as configurações e chaves reais do usuário (não grava histórico).
-/// Uso: `--selftest real [asr=Local] [llm=ChatGpt] arquivos.wav...`
-fn real_providers(args: &[String]) -> bool {
-    use crate::engine::{Mode, process};
+/// Configurações do usuário com trocas pela linha de comando (asr=, llm=, localllm=…).
+fn settings_from_args(args: &[String]) -> Settings {
     let mut s = Settings::load();
     for a in args {
         if let Some(v) = a.strip_prefix("asr=") {
@@ -380,6 +382,84 @@ fn real_providers(args: &[String]) -> bool {
             s.llm_provider = serde_json::from_value(serde_json::Value::String(v.into())).expect("llm inválido");
         }
     }
+    s
+}
+
+/// Avaliação da formatação: casos difíceis (autocorreções, listas, vícios de fala, nomes)
+/// com o que o texto final precisa ter ou não ter. Mede qualidade e tempo do modelo.
+fn eval_formatting(args: &[String]) -> bool {
+    use crate::context::AppContext;
+    let s = settings_from_args(args);
+    let path = args.iter().find_map(|a| a.strip_prefix("casos=")).unwrap_or("tools/eval/casos.json");
+    let cases: Vec<serde_json::Value> = match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|t| Ok(serde_json::from_str(&t)?)) {
+        Ok(c) => c,
+        Err(e) => return step(&format!("ler {path}"), Err::<String, _>(e)),
+    };
+    let think = match args.iter().find_map(|a| a.strip_prefix("think=")) {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    println!("       formatação: {:?} ({})", s.llm_provider, s.llm_model());
+    let strs = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let (mut passed, mut total_ms) = (0, 0u128);
+    for case in &cases {
+        let id = case["id"].as_str().unwrap_or("?");
+        let raw = case["raw"].as_str().unwrap_or_default();
+        let ctx = AppContext { app: case["app"].as_str().unwrap_or("notepad").into(), ..Default::default() };
+        let style = s.style_for(&ctx.app, &ctx.title);
+        let t0 = std::time::Instant::now();
+        let out = crate::engine::format_dictation(&s, &ctx, style, raw, think)
+            .map(|t| crate::textfix::polish(&t, raw, &ctx, style, true));
+        let ms = t0.elapsed().as_millis();
+        total_ms += ms;
+        let r = out.and_then(|out| {
+            let lower = out.to_lowercase();
+            let mut problems = Vec::new();
+            for want in strs(&case["tem"]) {
+                if !want.split('|').any(|alt| out.contains(alt)) {
+                    problems.push(format!("faltou {want:?}"));
+                }
+            }
+            for bad in strs(&case["sem"]) {
+                if lower.contains(&bad.to_lowercase()) {
+                    problems.push(format!("sobrou {bad:?}"));
+                }
+            }
+            if let Some(n) = case["linhas_min"].as_u64() {
+                let lines = out.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+                if lines < n {
+                    problems.push(format!("{lines} linha(s), esperava {n}"));
+                }
+            }
+            if crate::textfix::looks_broken(raw, &out) {
+                problems.push("saída quebrada".into());
+            }
+            let shown = out.replace('\n', " ⏎ ");
+            if problems.is_empty() {
+                Ok(format!("{ms} ms · {shown}"))
+            } else {
+                Err(anyhow::anyhow!("{} · {shown}", problems.join(", ")))
+            }
+        });
+        passed += r.is_ok() as usize;
+        step(id, r);
+    }
+    println!(
+        "       {passed}/{} casos certos; formatação média {} ms",
+        cases.len(),
+        total_ms / cases.len().max(1) as u128
+    );
+    passed == cases.len()
+}
+
+/// Testes com as configurações e chaves reais do usuário (não grava histórico).
+/// Uso: `--selftest real [asr=Local] [llm=ChatGpt] arquivos.wav...`
+fn real_providers(args: &[String]) -> bool {
+    use crate::engine::{Mode, process};
+    let s = settings_from_args(args);
     println!("       provedores: ASR={:?} ({}) · LLM={:?} ({})", s.asr_provider, s.asr_model(), s.llm_provider, s.llm_model());
     let mut ok = true;
     ok &= step("Teste de reconhecimento", crate::providers::test_asr(&s));
@@ -423,13 +503,20 @@ fn real_providers(args: &[String]) -> bool {
                     crate::livefmt::LiveFormatter::start(s.clone(), ctx_rx, seg)
                 });
             let start = std::time::Instant::now();
+            let (mut shown, mut updates) = (String::new(), Vec::new());
             for (i, chunk) in rec.samples.chunks(1600).enumerate() {
                 stream.push(chunk);
+                let p = stream.preview();
+                if p != shown {
+                    updates.push(format!("{:.1}s:{}", start.elapsed().as_secs_f64(), p.split_whitespace().count()));
+                    shown = p;
+                }
                 let next = std::time::Duration::from_millis(100 * (i as u64 + 1));
                 if let Some(wait) = next.checked_sub(start.elapsed()) {
                     std::thread::sleep(wait);
                 }
             }
+            println!("       prévias na tela (instante:palavras): {}", updates.join(" "));
             let mut pending = crate::stream::PendingStream::new(stream, label);
             pending.formatter = formatter;
             pending

@@ -167,6 +167,12 @@ impl PendingStream {
         Self { stream, label, stopped_at: Instant::now(), formatter: None }
     }
 
+    /// Transcrição em tempo real pelo servidor (Gemini Live, OpenAI Realtime), cujo texto
+    /// final costuma chegar em menos de 1 s; os trechos nas pausas demoram o que precisarem.
+    pub fn realtime(&self) -> bool {
+        self.label.starts_with("Gemini Live") || self.label.starts_with("OpenAI Realtime")
+    }
+
     pub fn finish(self) -> anyhow::Result<String> {
         let label = self.label.clone();
         let since = self.stopped_at;
@@ -811,6 +817,24 @@ impl Segmenter {
     }
 }
 
+/// Dica para o reconhecedor: o dicionário e o fim do que já foi transcrito (continuidade).
+fn chunk_hint(base: &str, texts: &[String]) -> String {
+    let previous = texts.join(" ");
+    let tail: String = previous.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+    [base, tail.as_str()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(". ")
+}
+
+fn to_wav(samples: &[f32]) -> Vec<u8> {
+    let duration_ms = (samples.len() as i64 * 1000) / TARGET_RATE as i64;
+    Recording { samples: samples.to_vec(), duration_ms, peak: 1.0 }.to_wav()
+}
+
+/// Prévia do trecho ainda aberto: com o Whisper local (rápido e sem custo) o trecho em
+/// andamento é transcrito de tempos em tempos só para mostrar na tela. O texto que vale
+/// continua sendo o do trecho inteiro, transcrito quando ele fecha.
+const PREVIEW_MIN: usize = TARGET_RATE as usize * 3 / 2;
+const PREVIEW_EVERY: usize = TARGET_RATE as usize;
+
 fn chunk_worker(
     settings: &Settings,
     rx: Receiver<Input>,
@@ -825,34 +849,69 @@ fn chunk_worker(
         if !s.has_speech {
             return Ok(None);
         }
-        // Continuidade: o fim do trecho anterior entra como dica de contexto.
-        let previous = texts.join(" ");
-        let tail: String = previous.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
-        let hint = [base_hint.as_str(), tail.as_str()]
-            .iter()
-            .filter(|p| !p.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(". ");
-        let duration_ms = (s.samples.len() as i64 * 1000) / TARGET_RATE as i64;
-        let wav = Recording { samples: s.samples.clone(), duration_ms, peak: 1.0 }.to_wav();
+        let hint = chunk_hint(&base_hint, texts);
+        let wav = to_wav(&s.samples);
         let t0 = Instant::now();
         let text = providers::transcribe(settings, &AsrInput { wav: &wav, language, prompt: &hint })?;
-        log::info!("trecho de {:.1}s transcrito em {} ms", duration_ms as f64 / 1000.0, t0.elapsed().as_millis());
+        log::info!(
+            "trecho de {:.1}s transcrito em {} ms",
+            s.samples.len() as f64 / TARGET_RATE as f64,
+            t0.elapsed().as_millis()
+        );
         let text = Some(text.trim().to_string()).filter(|t| !t.is_empty());
         if let (Some(t), Some(tx)) = (&text, &segments) {
             let _ = tx.send(t.clone());
         }
         Ok(text)
     };
+    let previews = settings.asr_provider == AsrProvider::Local;
+    // Prévia em andamento: (número do trecho, resultado). Só uma por vez.
+    let (ptx, prx) = bounded::<(usize, String)>(1);
+    let mut in_flight = false;
+    let mut previewed_len = 0usize;
+    let show = |texts: &[String], interim: &str| {
+        let mut all = texts.join(" ");
+        if !interim.is_empty() {
+            if !all.is_empty() {
+                all.push(' ');
+            }
+            all.push_str(interim);
+        }
+        *preview.lock() = all;
+    };
     loop {
         match rx.recv() {
             Ok(Input::Audio(s)) => {
-                if let Some(done) = seg.push(&s)
-                    && let Some(t) = transcribe(&done, &texts)?
+                if let Ok((chunk, text)) = prx.try_recv() {
+                    in_flight = false;
+                    // Prévia de um trecho que já fechou não vale mais.
+                    if chunk == texts.len() && previewed_len > 0 {
+                        show(&texts, &text);
+                    }
+                }
+                if let Some(done) = seg.push(&s) {
+                    previewed_len = 0;
+                    if let Some(t) = transcribe(&done, &texts)? {
+                        texts.push(t);
+                    }
+                    show(&texts, "");
+                } else if previews
+                    && !in_flight
+                    && seg.speech_frames >= 10
+                    && seg.pending.len() >= PREVIEW_MIN
+                    && seg.pending.len() >= previewed_len + PREVIEW_EVERY
                 {
-                    texts.push(t);
-                    *preview.lock() = texts.join(" ");
+                    previewed_len = seg.pending.len();
+                    let (settings, wav, hint, tx, chunk) =
+                        (settings.clone(), to_wav(&seg.pending), chunk_hint(&base_hint, &texts), ptx.clone(), texts.len());
+                    let spawned = std::thread::Builder::new().name("asr-preview".into()).spawn(move || {
+                        let language = (settings.language != "auto").then_some(settings.language.as_str());
+                        let text = providers::transcribe(&settings, &AsrInput { wav: &wav, language, prompt: &hint })
+                            .map(|t| t.trim().to_string())
+                            .unwrap_or_default();
+                        let _ = tx.send((chunk, text));
+                    });
+                    in_flight = spawned.is_ok();
                 }
             }
             Ok(Input::End) => {
