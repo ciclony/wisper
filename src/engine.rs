@@ -222,8 +222,23 @@ fn start(shared: &Shared, mode: Mode) -> State {
     }
     hotkey::set_recording(true);
     let use_ctx = settings.use_context;
-    let ctx = std::thread::spawn(move || context::capture(use_ctx, Duration::from_millis(700)));
-    let live = LiveSession::start(&settings, shared.audio.tap());
+    let (ctx_tx, ctx_rx) = crossbeam_channel::bounded(1);
+    let ctx = std::thread::spawn(move || {
+        let c = context::capture(use_ctx, Duration::from_millis(700));
+        let _ = ctx_tx.send(c.clone());
+        c
+    });
+    providers::prewarm(&settings);
+    let overlay = shared.overlay.clone();
+    let mut live = LiveSession::start(&settings, shared.audio.tap(), move |t| overlay.set_preview(t));
+    // Ditados longos em trechos já são formatados enquanto o usuário fala.
+    if let Some(l) = live.as_mut()
+        && mode == Mode::Dictate
+        && settings.llm_provider != LlmProvider::None
+        && let Some(segments) = l.segments.take()
+    {
+        l.formatter = crate::livefmt::LiveFormatter::start(settings.clone(), ctx_rx, segments);
+    }
     let rec = Rec { mode, locked: false, started: Instant::now(), ctx, live };
     set_recording_overlay(shared, &rec);
     shared.update(|s| {
@@ -370,10 +385,21 @@ pub fn process(
     let style = settings.style_for(&ctx.app, &ctx.title);
     let mut warning = None;
     let mut asr_label = format!("{:?}:{}", settings.asr_provider, settings.asr_model());
-    let streamed = live.and_then(|l| {
+    let mut live_format = None;
+    let mut streamed = None;
+    if let Some(mut l) = live {
         let label = l.label.clone();
-        l.finish().ok().map(|text| (label, text))
-    });
+        let formatter = l.formatter.take();
+        match l.finish() {
+            Ok(text) => {
+                live_format = formatter;
+                streamed = Some((label, text));
+            }
+            // Sem créditos ou chave recusada: a gravação inteira falharia do mesmo jeito.
+            Err(e) if e.downcast_ref::<providers::AccountProblem>().is_some() => return Err(e),
+            Err(_) => log::info!("transcrevendo a gravação completa"),
+        }
+    }
 
     let single_pass = streamed.is_none()
         && mode == Mode::Dictate
@@ -402,18 +428,20 @@ pub fn process(
         }
         let text = match (mode, settings.llm_provider) {
             (Mode::Dictate, LlmProvider::None) => textfix::tidy_raw(&raw),
-            (Mode::Dictate, _) => {
-                let sys = prompts::dictation_system(settings, style);
-                let user = prompts::dictation_user(settings, ctx, &textfix::tidy_raw(&raw));
-                match providers::complete(settings, &sys, &user) {
-                    Ok(out) => prompts::clean_output(&out),
-                    Err(e) => {
-                        // Melhor entregar o texto bruto do que nada.
-                        warning = Some(format!("Formatação indisponível, texto inserido sem ajustes: {e:#}"));
-                        raw.clone()
-                    }
-                }
+            (Mode::Dictate, _) if skips_format(settings, &asr_label, style) => {
+                log::info!("texto do {asr_label} já veio pronto; formatação dispensada");
+                textfix::tidy_raw(&raw)
             }
+            (Mode::Dictate, _) => match live_format.and_then(|f| f.finish(&raw)).map(Ok).unwrap_or_else(|| {
+                format_dictation(settings, ctx, style, &raw, None)
+            }) {
+                Ok(out) => out,
+                Err(e) => {
+                    // Melhor entregar o texto bruto do que nada.
+                    warning = Some(format!("Formatação indisponível, texto inserido sem ajustes: {e:#}"));
+                    raw.clone()
+                }
+            },
             (Mode::Command, LlmProvider::None) => {
                 anyhow::bail!("O modo comando precisa de um modelo de linguagem configurado.")
             }
@@ -448,6 +476,44 @@ pub fn process(
         text = fix_leading_space(&ctx.before, &text);
     }
     Ok(Some(Processed { raw, text, warning, single_pass, asr_label }))
+}
+
+/// O reconhecedor já entregou o texto pronto? O Gemini Live no modo SMART pontua, tira
+/// vícios de fala e aplica autocorreções; a IA de formatação só muda algo quando o estilo
+/// pede outro tom ou outra forma.
+fn skips_format(settings: &Settings, asr_label: &str, style: crate::settings::Style) -> bool {
+    use crate::settings::Style;
+    settings.skip_format_when_clean
+        && asr_label.starts_with("Gemini Live")
+        && matches!(style, Style::Default | Style::Casual)
+}
+
+/// Formata um ditado com o modelo de linguagem. O raciocínio dos modelos locais só é usado
+/// quando há autocorreção ou enumeração (`think` força um modo, para comparações).
+/// Saídas quebradas são refeitas sem raciocínio e, em último caso, viram a transcrição limpa.
+pub fn format_dictation(
+    settings: &Settings,
+    ctx: &AppContext,
+    style: crate::settings::Style,
+    raw: &str,
+    think: Option<bool>,
+) -> anyhow::Result<String> {
+    let sys = prompts::dictation_system(settings, style);
+    let user = prompts::dictation_user(settings, ctx, &textfix::tidy_raw(raw));
+    let think = think.unwrap_or_else(|| {
+        textfix::needs_reasoning(raw) && raw.split_whitespace().count() <= textfix::REASONING_MAX_WORDS
+    });
+    let call = |think| providers::complete_with(settings, &sys, &user, think).map(|o| prompts::clean_output(&o));
+    let mut out = call(think)?;
+    if think && textfix::looks_broken(raw, &out) {
+        log::warn!("a formatação com raciocínio saiu quebrada; repetindo sem raciocínio");
+        out = call(false)?;
+    }
+    if textfix::looks_broken(raw, &out) {
+        log::warn!("a formatação saiu quebrada; usando a transcrição limpa");
+        out = textfix::tidy_raw(raw);
+    }
+    Ok(out)
 }
 
 /// Processa e grava no histórico.

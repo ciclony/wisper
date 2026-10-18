@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP, HDC,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, FW_MEDIUM, GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HBITMAP, HDC,
+    HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -43,6 +45,8 @@ struct Model {
     phase: Phase,
     since: Instant,
     dark: bool,
+    /// Transcrição parcial mostrada acima da pílula durante a gravação.
+    preview: String,
 }
 
 #[derive(Clone)]
@@ -52,7 +56,7 @@ pub struct Overlay {
 
 impl Overlay {
     pub fn start(level: Level, dark: bool) -> Self {
-        let model = Arc::new(Mutex::new(Model { phase: Phase::Hidden, since: Instant::now(), dark }));
+        let model = Arc::new(Mutex::new(Model { phase: Phase::Hidden, since: Instant::now(), dark, preview: String::new() }));
         let m = model.clone();
         std::thread::Builder::new()
             .name("overlay".into())
@@ -64,8 +68,18 @@ impl Overlay {
     pub fn set(&self, phase: Phase) {
         let mut m = self.model.lock();
         if m.phase != phase {
+            if !matches!(m.phase, Phase::Recording { .. }) {
+                m.preview.clear(); // nova gravação
+            }
             m.phase = phase;
             m.since = Instant::now();
+        }
+    }
+
+    pub fn set_preview(&self, text: &str) {
+        let mut m = self.model.lock();
+        if m.preview != text {
+            m.preview = text.to_string();
         }
     }
 
@@ -78,8 +92,11 @@ impl Overlay {
 pub const WM_SHOW_REQUEST: u32 = 0x8000 + 1; // WM_APP + 1
 pub static SHOW_REQUEST: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
-const BASE_W: f32 = 260.0;
-const BASE_H: f32 = 84.0;
+const BASE_W: f32 = 520.0;
+const BASE_H: f32 = 140.0;
+/// Centro da pílula, medido a partir da base da janela.
+const PILL_FROM_BOTTOM: f32 = 42.0;
+const TEXT_PX: f32 = 13.5;
 const BARS: usize = 18;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -136,6 +153,98 @@ impl Drop for Surface {
     }
 }
 
+/// Texto desenhado pelo GDI em branco sobre preto; o canal vermelho vira a cobertura
+/// (a janela em camadas precisa de alfa por pixel, que o GDI não escreve).
+struct TextMask {
+    surface: Surface,
+    font: HFONT,
+    /// Cobertura (0..1) por pixel e largura do texto desenhado.
+    coverage: Vec<f32>,
+    width: f32,
+    text: String,
+}
+
+impl TextMask {
+    unsafe fn new(w: i32, h: i32, px: f32) -> Option<Self> {
+        unsafe {
+            let surface = Surface::new(w, h)?;
+            let font = CreateFontW(
+                -(px.round() as i32),
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Segoe UI"),
+            );
+            SelectObject(surface.dc, font.into());
+            SetTextColor(surface.dc, COLORREF(0x00FF_FFFF));
+            SetBkMode(surface.dc, TRANSPARENT);
+            Some(Self { surface, font, coverage: vec![0.0; (w * h) as usize], width: 0.0, text: String::new() })
+        }
+    }
+
+    fn measure(&self, text: &str) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        unsafe {
+            let _ = GetTextExtentPoint32W(self.surface.dc, &wide, &mut size);
+        }
+        size.cx as f32
+    }
+
+    /// Desenha o fim de `text` que cabe em `max_w` (o começo vira "…").
+    fn render(&mut self, text: &str, max_w: f32) {
+        if self.text == text {
+            return;
+        }
+        self.text = text.to_string();
+        let mut shown = text.trim().to_string();
+        if self.measure(&shown) > max_w {
+            let words: Vec<&str> = shown.split_whitespace().collect();
+            let mut start = 0;
+            loop {
+                start += 1;
+                let candidate = format!("…{}", words[start.min(words.len() - 1)..].join(" "));
+                if self.measure(&candidate) <= max_w || start + 1 >= words.len() {
+                    shown = candidate;
+                    break;
+                }
+            }
+        }
+        let (w, h) = (self.surface.w, self.surface.h);
+        unsafe {
+            std::ptr::write_bytes(self.surface.bits, 0, (w * h * 4) as usize);
+            let wide: Vec<u16> = shown.encode_utf16().collect();
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(self.surface.dc, &wide, &mut size);
+            let _ = TextOutW(self.surface.dc, 0, (h - size.cy) / 2, &wide);
+            let _ = GdiFlush();
+            self.width = (size.cx as f32).min(w as f32);
+            let bits = std::slice::from_raw_parts(self.surface.bits, (w * h * 4) as usize);
+            for (i, c) in self.coverage.iter_mut().enumerate() {
+                // BGRA; texto em tons de cinza (antialiasing sem ClearType).
+                *c = bits[i * 4 + 2] as f32 / 255.0;
+            }
+        }
+    }
+}
+
+impl Drop for TextMask {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font.into());
+        }
+    }
+}
+
 /// Monitor do app em foco: área útil (sem barra de tarefas) e escala de DPI.
 unsafe fn placement() -> (i32, i32, i32, f32) {
     unsafe {
@@ -178,6 +287,7 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
         };
 
         let mut surface: Option<Surface> = None;
+        let mut mask: Option<TextMask> = None;
         let mut canvas = Canvas::new(1, 1);
         let mut buf: Vec<u8> = Vec::new();
         let mut visible = false;
@@ -197,9 +307,9 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
                 DispatchMessageW(&msg);
             }
 
-            let (mut phase, since, dark) = {
+            let (mut phase, since, dark, preview) = {
                 let m = model.lock();
-                (m.phase, m.since, m.dark)
+                (m.phase, m.since, m.dark, m.preview.clone())
             };
             let age = since.elapsed();
             if (phase == Phase::Success && age > Duration::from_millis(900))
@@ -218,6 +328,7 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
                     surface = Surface::new(w, h);
                     canvas = Canvas::new(w as usize, h as usize);
                     buf = vec![0u8; (w * h * 4) as usize];
+                    mask = TextMask::new(((BASE_W - 80.0) * s) as i32, (TEXT_PX * 2.0 * s) as i32, TEXT_PX * s);
                 }
                 if let Some(sf) = &surface {
                     pos = (cx - sf.w / 2, bottom - sf.h - (14.0 * scale) as i32);
@@ -259,7 +370,14 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
 
             if let Some(sf) = &surface {
                 let t = start.elapsed().as_secs_f32();
-                draw(&mut canvas, scale, width, phase, dark, &bars, t);
+                let text = match (&mut mask, phase) {
+                    (Some(m), Phase::Recording { .. }) if !preview.trim().is_empty() => {
+                        m.render(&preview, (BASE_W - 80.0) * scale);
+                        Some(&*m)
+                    }
+                    _ => None,
+                };
+                draw(&mut canvas, scale, width, phase, dark, &bars, t, text);
                 canvas.to_bgra_premul(alpha, &mut buf);
                 std::ptr::copy_nonoverlapping(buf.as_ptr(), sf.bits, buf.len());
                 let screen = GetDC(None);
@@ -287,10 +405,11 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
     }
 }
 
-fn draw(c: &mut Canvas, s: f32, width: f32, phase: Phase, dark: bool, bars: &VecDeque<f32>, t: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw(c: &mut Canvas, s: f32, width: f32, phase: Phase, dark: bool, bars: &VecDeque<f32>, t: f32, text: Option<&TextMask>) {
     c.clear();
     let (w, h) = (c.w as f32, c.h as f32);
-    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (cx, cy) = (w / 2.0, h - PILL_FROM_BOTTOM * s);
     let hw = width * s / 2.0;
     let hh = 20.0 * s;
     let r = hh;
@@ -302,6 +421,25 @@ fn draw(c: &mut Canvas, s: f32, width: f32, phase: Phase, dark: bool, bars: &Vec
     };
     let accent = Rgba::hex(gfx::ACCENT, 1.0);
     let bbox = (cx - hw - 24.0 * s, cy - hh - 24.0 * s, cx + hw + 24.0 * s, cy + hh + 24.0 * s);
+
+    // Balão com o que já foi reconhecido, acima da pílula.
+    if let Some(m) = text {
+        let pad = 14.0 * s;
+        let (bw, bh) = (m.width / 2.0 + pad, TEXT_PX * s);
+        let by = cy - hh - 16.0 * s - bh;
+        let bb = (cx - bw - 20.0 * s, by - bh - 20.0 * s, cx + bw + 20.0 * s, by + bh + 20.0 * s);
+        c.shadow(bb, Rgba::hex(0x000000, if dark { 0.40 } else { 0.14 }), 12.0 * s, |x, y| {
+            sd_round(x, y - 2.0 * s, cx, by, bw, bh, 10.0 * s)
+        });
+        c.fill(bb, fill, |x, y| sd_round(x, y, cx, by, bw, bh, 10.0 * s));
+        c.fill(bb, border, |x, y| sd_round(x, y, cx, by, bw, bh, 10.0 * s).abs() - 0.5 * s);
+        let (mw, mh) = (m.surface.w as usize, m.surface.h as usize);
+        let (x0, y0) = (cx - m.width / 2.0, by - mh as f32 / 2.0);
+        c.fill_with((x0, y0, x0 + m.width, y0 + mh as f32), |x, y| {
+            let (ix, iy) = ((x - x0) as usize, (y - y0) as usize);
+            if ix < mw && iy < mh { (fg, m.coverage[iy * mw + ix]) } else { (fg, 0.0) }
+        });
+    }
 
     // Sombra, corpo e borda.
     c.shadow(bbox, Rgba::hex(0x000000, if dark { 0.45 } else { 0.18 }), 14.0 * s, |x, y| {
@@ -382,4 +520,37 @@ fn draw(c: &mut Canvas, s: f32, width: f32, phase: Phase, dark: bool, bars: &Vec
 
 fn sd_round(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     gfx::sd_round_rect(x, y, cx, cy, hw, hh, r.min(hw).min(hh))
+}
+
+#[cfg(test)]
+mod screenshots {
+    use super::*;
+
+    /// Gera `target/screenshots/overlay-*.png` sem abrir janela (`cargo test screenshots -- --ignored`).
+    #[test]
+    #[ignore = "gera capturas de tela"]
+    fn overlay_with_preview() {
+        let s = 1.5;
+        let (w, h) = ((BASE_W * s) as usize, (BASE_H * s) as usize);
+        let bars: VecDeque<f32> = (0..BARS).map(|i| 0.25 + 0.2 * ((i as f32) * 0.8).sin().abs()).collect();
+        let text = "Olá pessoal, vamos marcar a reunião de planejamento para sexta-feira às três da tarde. Por favor, confirmem até quarta";
+        let mut mask = unsafe { TextMask::new(((BASE_W - 80.0) * s) as i32, (TEXT_PX * 2.0 * s) as i32, TEXT_PX * s) }.unwrap();
+        mask.render(text, (BASE_W - 80.0) * s);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (dark, name) in [(false, "overlay-claro.png"), (true, "overlay-escuro.png")] {
+            let mut c = Canvas::new(w, h);
+            draw(&mut c, s, 168.0, Phase::Recording { locked: false, command: false }, dark, &bars, 0.3, Some(&mask));
+            // Fundo para ver a transparência.
+            let bg = if dark { [32u8, 34, 40] } else { [225u8, 228, 232] };
+            let rgba = c.to_rgba();
+            let mut img = image::RgbaImage::new(w as u32, h as u32);
+            for (i, p) in img.pixels_mut().enumerate() {
+                let a = rgba[i * 4 + 3] as f32 / 255.0;
+                let mix = |k: usize| (rgba[i * 4 + k] as f32 * a + bg[k] as f32 * (1.0 - a)) as u8;
+                *p = image::Rgba([mix(0), mix(1), mix(2), 255]);
+            }
+            img.save(dir.join(name)).unwrap();
+        }
+    }
 }

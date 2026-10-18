@@ -332,6 +332,10 @@ pub fn run(args: &[String]) -> i32 {
         ok &= realtime_mock();
     }
 
+    if args.iter().any(|a| a == "chatgpt-lab") {
+        chatgpt_lab();
+    }
+
     if args.iter().any(|a| a == "history") {
         ok &= replay_history(args);
     }
@@ -365,6 +369,9 @@ fn real_providers(args: &[String]) -> bool {
         }
         if let Some(v) = a.strip_prefix("asrmodel=") {
             s.set_asr_model(v.into());
+        }
+        if let Some(v) = a.strip_prefix("localllm=") {
+            s.local_llm_model = v.into();
         }
         if let Some(v) = a.strip_prefix("llmmodel=") {
             s.set_llm_model(v.into());
@@ -402,7 +409,19 @@ fn real_providers(args: &[String]) -> bool {
             (Mode::Dictate, crate::context::AppContext { app: "slack".into(), title: "#planejamento".into(), ..Default::default() })
         };
         // Streaming: fala simulada em tempo real (blocos de 100 ms); o tempo conta do fim da fala.
-        let live = crate::stream::open(&s).map(|(mut stream, label)| {
+        let nolive = args.iter().any(|a| a == "nolivefmt");
+        if !args.iter().any(|a| a == "noprewarm") {
+            crate::providers::prewarm(&s);
+        }
+        let live = crate::stream::open_with_segments(&s).map(|(mut stream, label, segments)| {
+            // Formatação durante a fala, como o motor faz.
+            let formatter = segments
+                .filter(|_| mode == Mode::Dictate && !nolive && s.llm_provider != crate::settings::LlmProvider::None)
+                .and_then(|seg| {
+                    let (ctx_tx, ctx_rx) = crossbeam_channel::bounded(1);
+                    let _ = ctx_tx.send(ctx.clone());
+                    crate::livefmt::LiveFormatter::start(s.clone(), ctx_rx, seg)
+                });
             let start = std::time::Instant::now();
             for (i, chunk) in rec.samples.chunks(1600).enumerate() {
                 stream.push(chunk);
@@ -411,7 +430,9 @@ fn real_providers(args: &[String]) -> bool {
                     std::thread::sleep(wait);
                 }
             }
-            crate::stream::PendingStream::new(stream, label)
+            let mut pending = crate::stream::PendingStream::new(stream, label);
+            pending.formatter = formatter;
+            pending
         });
         let t0 = std::time::Instant::now();
         let r = process(&s, &wav, &ctx, mode, live).map(|p| match p {
@@ -605,23 +626,27 @@ fn replay_history(args: &[String]) -> bool {
         let ctx = AppContext { app: app.clone(), title, ..Default::default() };
         let style = s.style_for(&ctx.app, &ctx.title);
         let t0 = std::time::Instant::now();
-        let sys = crate::prompts::dictation_system(&s, style);
-        let user = crate::prompts::dictation_user(&s, &ctx, &crate::textfix::tidy_raw(&raw));
-        let new = match crate::providers::complete(&s, &sys, &user) {
-            Ok(t) => crate::textfix::polish(&crate::prompts::clean_output(&t), &raw, &ctx, style, true),
+        let think = match args.iter().find_map(|a| a.strip_prefix("think=")) {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => None,
+        };
+        let new = match crate::engine::format_dictation(&s, &ctx, style, &raw, think) {
+            Ok(t) => crate::textfix::polish(&t, &raw, &ctx, style, true),
             Err(e) => {
                 ok = false;
                 format!("ERRO: {e:#}")
             }
         };
         let line = format!(
-            "#{id} [{app} · {style:?} · {:.1}s]
+            "#{id} [{app} · {style:?} · {:.1}s · raciocínio {:?}]
 BRUTO: {raw}
 ANTES: {old}
 AGORA: {new}
 
 ",
-            t0.elapsed().as_secs_f64()
+            t0.elapsed().as_secs_f64(),
+            think.unwrap_or_else(|| crate::textfix::needs_reasoning(&raw))
         );
         println!("       #{id} ok em {:.1}s", t0.elapsed().as_secs_f64());
         report.push_str(&line);
@@ -898,4 +923,47 @@ fn realtime_mock() -> bool {
         }
     }
     ok
+}
+
+/// Mede a latência do ChatGPT (assinatura) com cada nível de raciocínio.
+fn chatgpt_lab() {
+    let s = Settings::load();
+    let token = match crate::chatgpt::access_token(&parking_lot::RwLock::new(s.clone())) {
+        Ok(t) => t,
+        Err(e) => return println!("       sem login do ChatGPT: {e:#}"),
+    };
+    let resp = crate::chatgpt::raw_models(&token);
+    if let Ok(v) = &resp {
+        for m in v["models"].as_array().into_iter().flatten() {
+            let keys: Vec<String> = m
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter(|(k, _)| k.contains("reason") || k.contains("effort") || k.contains("verbos"))
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            println!("       {} {}", m["slug"].as_str().unwrap_or("?"), keys.join(" "));
+        }
+    }
+    let sys = crate::prompts::dictation_system(&s, crate::settings::Style::Default);
+    let ctx = crate::context::AppContext { app: "slack".into(), ..Default::default() };
+    let raw = "mano fiz algumas alterações no software agora os áudios são enviados em opus para IA então 10 vezes menos dados";
+    let user = crate::prompts::dictation_user(&s, &ctx, raw);
+    for effort in [None, Some("none"), Some("minimal"), Some("low")] {
+        for _ in 0..2 {
+            let t0 = std::time::Instant::now();
+            let r = crate::chatgpt::complete_with(&token, &s.chatgpt_model, &sys, &user, effort);
+            println!(
+                "       {:<8} {:>5} ms  {}",
+                effort.unwrap_or("padrão"),
+                t0.elapsed().as_millis(),
+                match r {
+                    Ok(t) => t,
+                    Err(e) => format!("ERRO {e:#}"),
+                }
+            );
+        }
+    }
 }

@@ -114,6 +114,10 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         *on = !*on;
         resp.mark_changed();
     }
+    // Leitores de tela: interruptor com o título da linha de configuração em que está.
+    let name = ui.ctx().data(|d| d.get_temp::<String>(row_title_id())).unwrap_or_default();
+    let value = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, resp.enabled(), value, &name));
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let bg = if *on { p.accent } else { p.stroke };
     let painter = ui.painter();
@@ -121,6 +125,10 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     painter.circle_filled(egui::pos2(x, rect.center().y), 8.0, Color32::WHITE);
     resp
+}
+
+fn row_title_id() -> egui::Id {
+    egui::Id::unique("setting-row-title")
 }
 
 /// Linha de configuração: título + descrição à esquerda, controle à direita.
@@ -134,7 +142,9 @@ pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&m
                 ui.label(RichText::new(desc).color(p.text_muted).size(12.5));
             }
         });
+        ui.ctx().data_mut(|d| d.insert_temp(row_title_id(), title.to_string()));
         ui.with_layout(Layout::right_to_left(Align::Center), control);
+        ui.ctx().data_mut(|d| d.remove::<String>(row_title_id()));
     });
 }
 
@@ -297,4 +307,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             });
         });
     changed
+}
+
+/// Nome para leitores de tela em controles sem rótulo próprio (o texto da linha de
+/// configuração fica ao lado, mas não é associado ao controle).
+pub fn a11y_name(resp: &egui::Response, role: egui::Role, name: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(role, resp.enabled(), name));
 }

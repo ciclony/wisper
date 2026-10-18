@@ -12,6 +12,7 @@ mod hotkey;
 mod insert;
 mod keys;
 mod local;
+mod livefmt;
 mod opus;
 mod overlay;
 mod prompts;

@@ -831,22 +831,28 @@ impl WisperApp {
                 ui.end_row();
                 for (i, r) in rules.iter_mut().enumerate() {
                     changed |= ui.add_sized([240.0, 30.0], TextEdit::singleline(&mut r.pattern)).lost_focus();
-                    egui::ComboBox::from_id_salt(("style", i)).selected_text(r.style.label()).width(200.0).show_ui(ui, |ui| {
-                        for st in Style::ALL {
-                            changed |= ui.selectable_value(&mut r.style, st, st.label()).clicked();
-                        }
-                    });
+                    {
+                        let combo = egui::ComboBox::from_id_salt(("style", i)).selected_text(r.style.label()).width(200.0).show_ui(ui, |ui| {
+                            for st in Style::ALL {
+                                changed |= ui.selectable_value(&mut r.style, st, st.label()).clicked();
+                            }
+                        });
+                        a11y_name(&combo.response, egui::Role::ComboBox, "Estilo da regra");
+                    }
                     if icon_button(ui, icon::DELETE, "Remover regra").clicked() {
                         remove = Some(i);
                     }
                     ui.end_row();
                 }
                 ui.add_sized([240.0, 30.0], TextEdit::singleline(&mut self.new_rule).hint_text("ex.: notion"));
-                egui::ComboBox::from_id_salt("new-style").selected_text(self.new_rule_style.label()).width(200.0).show_ui(ui, |ui| {
-                    for st in Style::ALL {
-                        ui.selectable_value(&mut self.new_rule_style, st, st.label());
-                    }
-                });
+                {
+                    let combo = egui::ComboBox::from_id_salt("new-style").selected_text(self.new_rule_style.label()).width(200.0).show_ui(ui, |ui| {
+                        for st in Style::ALL {
+                            ui.selectable_value(&mut self.new_rule_style, st, st.label());
+                        }
+                    });
+                    a11y_name(&combo.response, egui::Role::ComboBox, "Estilo da nova regra");
+                }
                 if icon_button(ui, icon::ADD, "Adicionar regra").clicked() && !self.new_rule.trim().is_empty() {
                     rules.push(StyleRule { pattern: self.new_rule.trim().to_lowercase(), style: self.new_rule_style });
                     self.new_rule.clear();
@@ -887,11 +893,14 @@ impl WisperApp {
             section_title(ui, icon::MIC, "1. Reconhecimento de voz (voz → texto)");
             let mut asr = s.asr_provider;
             setting_row(ui, "Provedor", "Quem converte o áudio em texto.", |ui| {
-                egui::ComboBox::from_id_salt("asr").selected_text(asr.label()).width(260.0).show_ui(ui, |ui| {
-                    for a in AsrProvider::ALL {
-                        ui.selectable_value(&mut asr, a, a.label());
-                    }
-                });
+                {
+                    let combo = egui::ComboBox::from_id_salt("asr").selected_text(asr.label()).width(260.0).show_ui(ui, |ui| {
+                        for a in AsrProvider::ALL {
+                            ui.selectable_value(&mut asr, a, a.label());
+                        }
+                    });
+                    a11y_name(&combo.response, egui::Role::ComboBox, "Reconhecimento de voz");
+                }
             });
             if asr != s.asr_provider {
                 self.edit(&ctx, |x| x.asr_provider = asr);
@@ -939,11 +948,14 @@ impl WisperApp {
             let s = self.settings();
             let mut llm = s.llm_provider;
             setting_row(ui, "Provedor", "Remove vícios de fala, pontua, aplica correções e o estilo do app.", |ui| {
-                egui::ComboBox::from_id_salt("llm").selected_text(llm.label()).width(260.0).show_ui(ui, |ui| {
-                    for l in LlmProvider::ALL {
-                        ui.selectable_value(&mut llm, l, l.label());
-                    }
-                });
+                {
+                    let combo = egui::ComboBox::from_id_salt("llm").selected_text(llm.label()).width(260.0).show_ui(ui, |ui| {
+                        for l in LlmProvider::ALL {
+                            ui.selectable_value(&mut llm, l, l.label());
+                        }
+                    });
+                    a11y_name(&combo.response, egui::Role::ComboBox, "Modelo de linguagem");
+                }
             });
             if llm != s.llm_provider {
                 self.edit(&ctx, |x| x.llm_provider = llm);
@@ -1364,11 +1376,14 @@ impl WisperApp {
                     setting_row(ui, "Modelo", "Modelos liberados para a sua conta.", |ui| match &models {
                         Some(list) if !list.is_empty() => {
                             let current = list.iter().find(|m| m.slug == chosen).map(|m| m.name.clone()).unwrap_or_else(|| chosen.clone());
-                            egui::ComboBox::from_id_salt("chatgpt-model").selected_text(current).width(260.0).show_ui(ui, |ui| {
-                                for m in list {
-                                    ui.selectable_value(&mut chosen, m.slug.clone(), &m.name);
-                                }
-                            });
+                            {
+                                let combo = egui::ComboBox::from_id_salt("chatgpt-model").selected_text(current).width(260.0).show_ui(ui, |ui| {
+                                    for m in list {
+                                        ui.selectable_value(&mut chosen, m.slug.clone(), &m.name);
+                                    }
+                                });
+                                a11y_name(&combo.response, egui::Role::ComboBox, "Modelo do ChatGPT");
+                            }
                         }
                         _ => {
                             ui.spinner();
@@ -1549,7 +1564,10 @@ impl WisperApp {
             }
             let mut max = s.max_recording_secs;
             setting_row(ui, "Duração máxima", "A gravação é encerrada automaticamente.", |ui| {
-                ui.add(egui::Slider::new(&mut max, 30..=1200).suffix(" s"));
+                let slider = ui.add(egui::Slider::new(&mut max, 30..=1200).show_value(false));
+                a11y_name(&slider, egui::Role::Slider, "Duração máxima");
+                let value = ui.add(egui::DragValue::new(&mut max).range(30..=1200).suffix(" s"));
+                a11y_name(&value, egui::Role::SpinButton, "Duração máxima em segundos");
             });
             if max != s.max_recording_secs {
                 self.edit(&ctx, |x| x.max_recording_secs = max);
@@ -1564,15 +1582,18 @@ impl WisperApp {
                 if icon_button(ui, icon::REFRESH, "Atualizar lista").clicked() {
                     self.devices = audio::list_input_devices();
                 }
-                egui::ComboBox::from_id_salt("mic")
-                    .selected_text(mic.clone().unwrap_or_else(|| "Padrão do Windows".into()))
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut mic, None, "Padrão do Windows");
-                        for d in &self.devices {
-                            ui.selectable_value(&mut mic, Some(d.clone()), d);
-                        }
-                    });
+                {
+                    let combo = egui::ComboBox::from_id_salt("mic")
+                        .selected_text(mic.clone().unwrap_or_else(|| "Padrão do Windows".into()))
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut mic, None, "Padrão do Windows");
+                            for d in &self.devices {
+                                ui.selectable_value(&mut mic, Some(d.clone()), d);
+                            }
+                        });
+                    a11y_name(&combo.response, egui::Role::ComboBox, "Microfone");
+                }
             });
             if mic != s.microphone {
                 self.edit(&ctx, |x| x.microphone = mic);
@@ -1591,11 +1612,14 @@ impl WisperApp {
             let mut lang = s.language.clone();
             setting_row(ui, "Idioma principal", "Ajuda o reconhecimento; você pode misturar idiomas no modo automático.", |ui| {
                 let current = langs.iter().find(|(c, _)| *c == lang).map(|(_, n)| *n).unwrap_or("Personalizado");
-                egui::ComboBox::from_id_salt("lang").selected_text(current).width(260.0).show_ui(ui, |ui| {
-                    for (code, name) in langs {
-                        ui.selectable_value(&mut lang, code.to_string(), name);
-                    }
-                });
+                {
+                    let combo = egui::ComboBox::from_id_salt("lang").selected_text(current).width(260.0).show_ui(ui, |ui| {
+                        for (code, name) in langs {
+                            ui.selectable_value(&mut lang, code.to_string(), name);
+                        }
+                    });
+                    a11y_name(&combo.response, egui::Role::ComboBox, "Idioma principal");
+                }
             });
             if lang != s.language {
                 self.edit(&ctx, |x| x.language = lang);
@@ -1625,6 +1649,18 @@ impl WisperApp {
             });
             if compress != s.compress_audio {
                 self.edit(&ctx, |x| x.compress_audio = compress);
+            }
+            let mut skip = s.skip_format_when_clean;
+            setting_row(
+                ui,
+                "Pular a formatação quando o texto já vem pronto",
+                "Com o Gemini Live, o texto chega pontuado e sem vícios de fala; a IA de formatação só entra nos estilos formal, muito casual e técnico. Cerca de 1 s mais rápido.",
+                |ui| {
+                    toggle(ui, &mut skip);
+                },
+            );
+            if skip != s.skip_format_when_clean {
+                self.edit(&ctx, |x| x.skip_format_when_clean = skip);
             }
         });
         ui.add_space(12.0);
@@ -1677,13 +1713,16 @@ impl WisperApp {
 fn model_picker(ui: &mut egui::Ui, id: &str, model: &mut String, suggestions: &[&str]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        egui::ComboBox::from_id_salt(id).selected_text("").width(28.0).show_ui(ui, |ui| {
-            for m in suggestions {
-                if ui.selectable_label(model == m, *m).clicked() {
-                    *model = m.to_string();
+        {
+            let combo = egui::ComboBox::from_id_salt(id).selected_text("").width(28.0).show_ui(ui, |ui| {
+                for m in suggestions {
+                    if ui.selectable_label(model == m, *m).clicked() {
+                        *model = m.to_string();
+                    }
                 }
-            }
-        });
+            });
+            a11y_name(&combo.response, egui::Role::ComboBox, "Sugestões de modelo");
+        }
         ui.add(TextEdit::singleline(model).desired_width(226.0));
     });
 }
@@ -1771,46 +1810,74 @@ fn fmt_minutes(m: f64) -> String {
 #[cfg(test)]
 mod screenshots {
     use super::*;
+    use egui_kittest::kittest::Queryable;
     use parking_lot::RwLock;
 
-    /// Renderiza a página fora da tela (sem abrir janela nem mexer em teclado e mouse)
-    /// com as configurações do usuário, sem salvá-las. Gera PNGs em `target/screenshots`.
-    /// Rodar com `cargo test screenshots -- --ignored`.
-    fn render(page: Page, theme: ThemeChoice, height: f32, file: &str) {
-        let mut settings = Settings::load();
-        settings.theme = theme;
+    /// O app numa janela fora da tela (sem abrir janela nem mexer em teclado e mouse).
+    fn harness(settings: Settings, page: Page, height: f32) -> egui_kittest::Harness<'static, WisperApp> {
+        let theme = settings.theme;
         let settings = Arc::new(RwLock::new(settings));
         crate::settings::set_global(settings.clone());
         let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
         let (_tray_tx, tray_rx) = crossbeam_channel::unbounded();
-        let mut harness = egui_kittest::Harness::builder().with_size([1080.0, height]).with_accessibility_check(false)
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([1080.0, height])
             // O harness força um tema próprio; usa o mesmo que o app aplicaria.
             .with_theme(if theme == ThemeChoice::Light { egui::Theme::Light } else { egui::Theme::Dark })
-            .wgpu().build_eframe(|cc| {
-            let audio = audio::AudioService::start();
-            let shared = Shared {
-                settings,
-                history: crate::history::History::open().unwrap(),
-                overlay: crate::overlay::Overlay::start(audio.level.clone(), true),
-                audio,
-                status: Default::default(),
-                repaint: cc.egui_ctx.clone(),
-            };
-            let mut app = WisperApp::new(cc, shared, cmd_tx, tray_rx, None, false);
-            app.page = page;
-            app
-        });
+            .wgpu()
+            .build_eframe(|cc| {
+                let audio = audio::AudioService::start();
+                let shared = Shared {
+                    settings,
+                    history: crate::history::History::open().unwrap(),
+                    overlay: crate::overlay::Overlay::start(audio.level.clone(), true),
+                    audio,
+                    status: Default::default(),
+                    repaint: cc.egui_ctx.clone(),
+                };
+                let mut app = WisperApp::new(cc, shared, cmd_tx, tray_rx, None, false);
+                app.page = page;
+                app
+            });
         harness.run_steps(6);
-        let img = harness.render().expect("render");
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
-        std::fs::create_dir_all(&dir).unwrap();
-        img.save(dir.join(file)).unwrap();
+        harness
     }
 
+    /// Capturas com as configurações do usuário (sem salvá-las) em `target/screenshots`,
+    /// depois cliques nos interruptores com configurações temporárias.
+    /// Rodar com `cargo test screenshots -- --ignored`.
     #[test]
     #[ignore = "gera capturas de tela"]
     fn settings_page() {
-        render(Page::Settings, ThemeChoice::Light, 2400.0, "configuracoes-claro.png");
-        render(Page::Settings, ThemeChoice::Dark, 2400.0, "configuracoes-escuro.png");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (theme, file) in [(ThemeChoice::Light, "configuracoes-claro.png"), (ThemeChoice::Dark, "configuracoes-escuro.png")] {
+            let mut settings = Settings::load();
+            settings.theme = theme;
+            let mut h = harness(settings, Page::Settings, 2400.0);
+            h.render().expect("render").save(dir.join(file)).unwrap();
+        }
+
+        // Cliques: cada interruptor novo precisa mudar e ser salvo.
+        let tmp = std::env::temp_dir().join(format!("wisper-ui-test-{}", std::process::id()));
+        // SAFETY: este teste roda sozinho (ignorado por padrão) e nada mais lê a variável agora.
+        unsafe { std::env::set_var("WISPER_DATA_DIR", &tmp) };
+        let mut h = harness(Settings::default(), Page::Settings, 2400.0);
+        let switches = [
+            "Transcrever enquanto você fala",
+            "Comprimir o áudio (Opus)",
+            "Pular a formatação quando o texto já vem pronto",
+        ];
+        for name in switches {
+            h.get_by_role_and_label(egui::Role::Switch, name).click();
+            h.run_steps(3);
+        }
+        let saved = Settings::load();
+        drop(h);
+        unsafe { std::env::remove_var("WISPER_DATA_DIR") };
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!saved.stream_audio, "streaming não foi desligado");
+        assert!(!saved.compress_audio, "compressão não foi desligada");
+        assert!(!saved.skip_format_when_clean, "pular formatação não foi desligado");
     }
 }

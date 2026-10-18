@@ -14,6 +14,59 @@ const FILLERS: &[&str] = &[
 /// Abreviações comuns após as quais um ponto não encerra a frase.
 const ABBREVIATIONS: &[&str] = &["etc", "sr", "sra", "srta", "dr", "dra", "prof", "ex", "vs", "obs", "p", "pág", "nº", "tel"];
 
+/// Expressões de autocorreção (comparadas em minúsculas, entre espaços, sem pontuação).
+const CORRECTION_CUES: &[&str] = &[
+    "quer dizer", "na verdade", "melhor dizendo", "ou melhor", "aliás", "digo", "corrigindo", "errei",
+    "não não", "não pera", "pera", "peraí", "espera", "opa", "foi mal", "desculpa",
+    "scratch that", "i mean", "actually", "no wait", "wait", "sorry", "or rather",
+    "o sea", "mejor dicho", "perdón", "en realidad",
+];
+
+/// Enumerações que viram listas.
+const LIST_CUES: &[&str] = &["primeiro", "segundo", "terceiro", "em primeiro lugar", "item", "tópico", "first", "second", "third"];
+
+fn padded_words(text: &str, max_words: usize) -> String {
+    let norm: String =
+        text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { ' ' }).collect();
+    format!(" {} ", norm.split_whitespace().take(max_words).collect::<Vec<_>>().join(" "))
+}
+
+fn has_cue(padded: &str, cues: &[&str]) -> bool {
+    cues.iter().any(|cue| padded.contains(&format!(" {cue} ")))
+}
+
+/// O ditado precisa do raciocínio do modelo local? Frases simples só precisam de
+/// pontuação e limpeza, que o modelo faz bem sem pensar (e 10 vezes mais rápido).
+pub fn needs_reasoning(raw: &str) -> bool {
+    let p = padded_words(raw, usize::MAX);
+    has_cue(&p, CORRECTION_CUES) || has_cue(&p, LIST_CUES)
+}
+
+/// O trecho começa corrigindo o anterior ("não, quer dizer…")? Então os dois precisam
+/// ser formatados juntos.
+pub fn starts_with_correction(text: &str) -> bool {
+    let p = padded_words(text, 5);
+    p.starts_with(" não ") || p.starts_with(" no ") || has_cue(&p, CORRECTION_CUES)
+}
+
+/// Acima disso o raciocínio curto do modelo local não dá conta e acaba vazando para o texto.
+pub const REASONING_MAX_WORDS: usize = 80;
+
+/// A saída do modelo parece quebrada? Modelos pequenos às vezes esgotam o raciocínio e
+/// escrevem anotações ("**Original:**", tópicos) ou devolvem só parte do ditado.
+pub fn looks_broken(raw: &str, out: &str) -> bool {
+    let notes = ["Original:", "Cleaning:", "Corrected:", "Draft:", "Rascunho:", "Texto corrigido:"];
+    let leaked = (out.contains("**") && !raw.contains("**"))
+        || out.lines().any(|l| l.trim_start().starts_with("*   ") || l.trim_start().starts_with("* *"))
+        || notes.iter().any(|m| out.contains(m) && !raw.contains(m));
+    if leaked {
+        return true;
+    }
+    let (r, o) = (raw.split_whitespace().count(), out.split_whitespace().count());
+    // A limpeza remove vícios e autocorreções, mas não metade de um ditado longo.
+    r >= 15 && (o * 2 < r || o * 5 > r * 8)
+}
+
 /// Limpa a transcrição bruta antes de enviá-la ao modelo.
 pub fn tidy_raw(raw: &str) -> String {
     let collapsed = collapse_stretched(raw);
@@ -252,5 +305,39 @@ mod tests {
         assert_eq!(polish("git status", "", &ctx("", ""), Style::Technical, true), "git status");
         assert_eq!(polish("ok tá; valeu", "", &ctx("", ""), Style::VeryCasual, true), "ok tá. valeu");
         assert_eq!(polish("Pronto, tudo certo", "", &ctx("", ""), Style::Default, false), "Pronto, tudo certo");
+    }
+
+    #[test]
+    fn reasoning_only_for_corrections_and_lists() {
+        assert!(needs_reasoning("a gente se fala amanhã não quer dizer depois de amanhã"));
+        assert!(needs_reasoning("colocar a chave da API na verdade né"));
+        assert!(needs_reasoning("preciso de três coisas primeiro pão segundo leite"));
+        assert!(needs_reasoning("Send it Monday, I mean Tuesday."));
+        assert!(!needs_reasoning("Estou testando o meu modelo local para transcrever e corrigir texto"));
+        assert!(!needs_reasoning("mano, absurdo demais, isso aqui tá funcionando muito bem"));
+        assert!(!needs_reasoning("o segundo-sargento chegou")); // palavra composta não é enumeração
+    }
+
+    #[test]
+    fn broken_outputs() {
+        let raw = "bom dia urso como é que você tá mano eu tô fazendo essa mensagem pra tu utilizando um software que eu fiz ontem basicamente";
+        assert!(looks_broken(raw, "Bom dia, Urso, como é que você tá, mano?"));
+        assert!(looks_broken(raw, "**Original:** Bom dia, Urso, como é que você tá, mano? Eu tô fazendo essa mensagem pra tu utilizando um software."));
+        assert!(looks_broken(raw, "Bom dia.\n    *   *Cleaning:* \"Bom dia\""));
+        assert!(!looks_broken(
+            raw,
+            "Bom dia, Urso, como é que você tá, mano? Eu tô fazendo essa mensagem pra tu utilizando um software que eu fiz ontem."
+        ));
+        assert!(!looks_broken("amanhã não quer dizer sexta", "Sexta."));
+        assert!(!looks_broken("lista de compras pão leite", "Lista de compras:\n- pão\n- leite"));
+    }
+
+    #[test]
+    fn corrections_at_chunk_start() {
+        assert!(starts_with_correction("Não, quer dizer, sexta."));
+        assert!(starts_with_correction("na verdade é amanhã"));
+        assert!(starts_with_correction("Opa, errei, é o segundo"));
+        assert!(!starts_with_correction("Então a gente se encontra lá, na verdade, depois das três horas da tarde"));
+        assert!(!starts_with_correction("E também quero falar do projeto"));
     }
 }

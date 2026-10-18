@@ -23,14 +23,17 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use crate::audio::{LiveTap, Recording, StreamResampler, TARGET_RATE};
+use crate::livefmt::LiveFormatter;
 use crate::providers::{self, AsrInput};
 use crate::settings::{AsrProvider, Settings};
 
 pub const GEMINI_LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
 pub const OPENAI_REALTIME_MODEL: &str = "gpt-live-transcribe";
 
-/// Quanto esperar pelo texto final depois de soltar a tecla.
-const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Quanto esperar pelo texto final depois de soltar a tecla. Normalmente ele chega em
+/// menos de 1 s; quando o servidor se atrasa (às vezes fica para trás do tempo real e não
+/// fecha o turno), vale mais transcrever a gravação inteira do que continuar esperando.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Uma transcrição em andamento.
@@ -39,14 +42,38 @@ pub trait AsrStream: Send {
     fn push(&mut self, samples: &[f32]);
     /// Fim da fala: devolve a transcrição completa.
     fn finish(self: Box<Self>) -> anyhow::Result<String>;
+    /// O que já foi reconhecido até agora (para mostrar durante a gravação).
+    fn preview(&self) -> String {
+        String::new()
+    }
 }
 
 /// Abre o streaming adequado ao provedor de voz configurado.
 /// `None` quando o streaming está desligado ou não se aplica.
 pub fn open(settings: &Settings) -> Option<(Box<dyn AsrStream>, String)> {
+    open_with_segments(settings).map(|(stream, label, _)| (stream, label))
+}
+
+/// Texto de cada trecho transcrito, na ordem.
+pub type Segments = Receiver<String>;
+
+/// Como `open`, e para o streaming em trechos também devolve o texto de cada trecho assim
+/// que é transcrito (o canal fecha no fim da fala), para a formatação durante a fala.
+pub fn open_with_segments(settings: &Settings) -> Option<(Box<dyn AsrStream>, String, Option<Segments>)> {
     if !settings.stream_audio {
         return None;
     }
+    match settings.asr_provider {
+        AsrProvider::Local | AsrProvider::Groq | AsrProvider::Custom => {
+            let label = format!("{:?} (trechos):{}", settings.asr_provider, settings.asr_model());
+            let (tx, rx) = unbounded();
+            Some((Box::new(Chunked::start(settings.clone(), Some(tx))), label, Some(rx)))
+        }
+        _ => open_ws(settings).map(|(stream, label)| (stream, label, None)),
+    }
+}
+
+fn open_ws(settings: &Settings) -> Option<(Box<dyn AsrStream>, String)> {
     match settings.asr_provider {
         AsrProvider::Gemini => {
             let key = settings.secret("gemini")?;
@@ -58,10 +85,7 @@ pub fn open(settings: &Settings) -> Option<(Box<dyn AsrStream>, String)> {
             let proto = OpenAiRealtime::new(key, settings);
             Some((ws_stream(proto), format!("OpenAI Realtime:{OPENAI_REALTIME_MODEL}")))
         }
-        AsrProvider::Local | AsrProvider::Groq | AsrProvider::Custom => {
-            let label = format!("{:?} (trechos):{}", settings.asr_provider, settings.asr_model());
-            Some((Box::new(Chunked::start(settings.clone())), label))
-        }
+        _ => None,
     }
 }
 
@@ -72,6 +96,9 @@ pub struct LiveSession {
     stop: Arc<AtomicBool>,
     feeder: Option<JoinHandle<Box<dyn AsrStream>>>,
     label: String,
+    /// Texto de cada trecho, para a formatação durante a fala.
+    pub segments: Option<Receiver<String>>,
+    pub formatter: Option<LiveFormatter>,
 }
 
 /// Streaming que já recebeu todo o áudio e só aguarda o texto final.
@@ -79,22 +106,30 @@ pub struct PendingStream {
     stream: Box<dyn AsrStream>,
     pub label: String,
     stopped_at: Instant,
+    pub formatter: Option<LiveFormatter>,
 }
 
 impl LiveSession {
-    pub fn start(settings: &Settings, mut tap: LiveTap) -> Option<Self> {
-        let (mut stream, label) = open(settings)?;
+    /// `on_preview` recebe a transcrição parcial sempre que ela muda.
+    pub fn start(settings: &Settings, mut tap: LiveTap, on_preview: impl Fn(&str) + Send + 'static) -> Option<Self> {
+        let (mut stream, label, segments) = open_with_segments(settings)?;
         log::info!("streaming iniciado: {label}");
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let feeder = std::thread::Builder::new()
             .name("stream-feed".into())
             .spawn(move || {
+                let mut shown = String::new();
                 loop {
                     let done = flag.load(Ordering::SeqCst);
                     let samples = tap.read();
                     if !samples.is_empty() {
                         stream.push(&samples);
+                    }
+                    let preview = stream.preview();
+                    if preview != shown {
+                        on_preview(&preview);
+                        shown = preview;
                     }
                     if done {
                         return stream;
@@ -103,14 +138,19 @@ impl LiveSession {
                 }
             })
             .ok()?;
-        Some(Self { stop, feeder: Some(feeder), label })
+        Some(Self { stop, feeder: Some(feeder), label, segments, formatter: None })
     }
 
     /// Para de ler o microfone (chamar antes de `AudioService::end`, que esvazia o buffer).
     pub fn stop(mut self) -> Option<PendingStream> {
         self.stop.store(true, Ordering::SeqCst);
         let stream = self.feeder.take()?.join().ok()?;
-        Some(PendingStream { stream, label: std::mem::take(&mut self.label), stopped_at: Instant::now() })
+        Some(PendingStream {
+            stream,
+            label: std::mem::take(&mut self.label),
+            stopped_at: Instant::now(),
+            formatter: self.formatter.take(),
+        })
     }
 }
 
@@ -124,7 +164,7 @@ impl Drop for LiveSession {
 impl PendingStream {
     /// Para os autotestes, que alimentam o streaming sem microfone.
     pub fn new(stream: Box<dyn AsrStream>, label: String) -> Self {
-        Self { stream, label, stopped_at: Instant::now() }
+        Self { stream, label, stopped_at: Instant::now(), formatter: None }
     }
 
     pub fn finish(self) -> anyhow::Result<String> {
@@ -137,7 +177,7 @@ impl PendingStream {
                 since.elapsed().as_millis(),
                 t.chars().count()
             ),
-            Err(e) => log::warn!("streaming {label} falhou, usando a gravação completa: {e:#}"),
+            Err(e) => log::warn!("streaming {label} falhou: {e:#}"),
         }
         r
     }
@@ -167,6 +207,10 @@ trait Protocol: Send + 'static {
     fn poll(&mut self) -> Option<String> {
         None
     }
+    /// Transcrição parcial mais recente, se o serviço envia.
+    fn preview(&self) -> Option<&str> {
+        None
+    }
 }
 
 enum Input {
@@ -177,6 +221,7 @@ enum Input {
 struct WsStream {
     tx: Sender<Input>,
     result: Receiver<anyhow::Result<String>>,
+    preview: Arc<parking_lot::Mutex<String>>,
 }
 
 impl AsrStream for WsStream {
@@ -190,17 +235,23 @@ impl AsrStream for WsStream {
             .recv_timeout(FINISH_TIMEOUT)
             .map_err(|_| anyhow!("tempo esgotado esperando a transcrição em tempo real"))?
     }
+
+    fn preview(&self) -> String {
+        self.preview.lock().clone()
+    }
 }
 
 fn ws_stream(proto: impl Protocol) -> Box<dyn AsrStream> {
     let (tx, rx) = unbounded();
     let (rtx, rrx) = bounded(1);
     let name = proto.name();
+    let preview = Arc::new(parking_lot::Mutex::new(String::new()));
+    let shared = preview.clone();
     let _ = std::thread::Builder::new().name(format!("ws-{name}")).spawn(move || {
-        let r = ws_worker(proto, rx);
+        let r = ws_worker(proto, rx, &shared);
         let _ = rtx.send(r);
     });
-    Box::new(WsStream { tx, result: rrx })
+    Box::new(WsStream { tx, result: rrx, preview })
 }
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -236,7 +287,11 @@ fn would_block(e: &tungstenite::Error) -> bool {
     matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
 }
 
-fn ws_worker(mut proto: impl Protocol, rx: Receiver<Input>) -> anyhow::Result<String> {
+fn ws_worker(
+    mut proto: impl Protocol,
+    rx: Receiver<Input>,
+    preview: &parking_lot::Mutex<String>,
+) -> anyhow::Result<String> {
     let t0 = Instant::now();
     let mut ws = connect(proto.request()?).with_context(|| format!("{}: conexão", proto.name()))?;
     log::info!("{}: conectado em {} ms", proto.name(), t0.elapsed().as_millis());
@@ -270,6 +325,11 @@ fn ws_worker(mut proto: impl Protocol, rx: Receiver<Input>) -> anyhow::Result<St
             Ok(_) => {}
             Err(e) if would_block(&e) => {}
             Err(e) => return Err(anyhow!("{}: {e}", proto.name())),
+        }
+        if let Some(p) = proto.preview()
+            && *preview.lock() != p
+        {
+            *preview.lock() = p.to_string();
         }
         if let Some(text) = proto.poll() {
             let _ = ws.close(None);
@@ -320,12 +380,31 @@ fn ws_worker(mut proto: impl Protocol, rx: Receiver<Input>) -> anyhow::Result<St
     }
 }
 
+fn trace_clock() -> &'static Instant {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now)
+}
+
 fn handle(proto: &mut impl Protocol, raw: &[u8], ending: bool) -> anyhow::Result<Option<String>> {
     match serde_json::from_slice::<Value>(raw) {
         Ok(v) => {
             if cfg!(debug_assertions) && std::env::var_os("WISPER_WS_TRACE").is_some() {
                 let code = v.pointer("/error/code").or(v.pointer("/error/type")).and_then(Value::as_str).unwrap_or("");
-                log::info!("{} ← {} {code}", proto.name(), v["type"].as_str().unwrap_or("?"));
+                // OpenAI tem "type"; o Gemini, chaves de primeiro e segundo nível.
+                let kind = v["type"].as_str().map(String::from).unwrap_or_else(|| {
+                    v.as_object()
+                        .map(|o| {
+                            o.iter()
+                                .map(|(k, inner)| match inner.as_object() {
+                                    Some(i) => format!("{k}{{{}}}", i.keys().cloned().collect::<Vec<_>>().join(",")),
+                                    None => k.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default()
+                });
+                log::info!("{} ← {kind} {code} (+{} ms)", proto.name(), trace_clock().elapsed().as_millis());
             }
             proto.on_message(&v, ending)
         }
@@ -363,6 +442,8 @@ struct GeminiLive {
     texts: Vec<String>,
     completed: Option<Instant>,
     activity_ended: bool,
+    /// Transcrição parcial (acumulada) enviada durante a fala.
+    interim: String,
 }
 
 impl GeminiLive {
@@ -377,6 +458,7 @@ impl GeminiLive {
             texts: Vec::new(),
             completed: None,
             activity_ended: false,
+            interim: String::new(),
         }
     }
 }
@@ -448,6 +530,9 @@ impl Protocol for GeminiLive {
                 self.texts.push(t.to_string());
             }
         }
+        if let Some(t) = v.pointer("/serverContent/interimInputTranscription/text").and_then(Value::as_str) {
+            self.interim = t.trim().to_string();
+        }
         if v.pointer("/voiceActivity/type").and_then(Value::as_str) == Some("ACTIVITY_END") {
             self.activity_ended = true;
         }
@@ -457,6 +542,10 @@ impl Protocol for GeminiLive {
             self.completed.get_or_insert_with(Instant::now);
         }
         Ok(None)
+    }
+
+    fn preview(&self) -> Option<&str> {
+        Some(&self.interim)
     }
 
     fn poll(&mut self) -> Option<String> {
@@ -549,7 +638,12 @@ impl Protocol for OpenAiRealtime {
     fn on_message(&mut self, v: &Value, _ending: bool) -> anyhow::Result<Option<String>> {
         match v["type"].as_str().unwrap_or("") {
             "error" => {
-                bail!("OpenAI Realtime: {}", v.pointer("/error/message").and_then(Value::as_str).unwrap_or("erro"))
+                let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("erro");
+                let code = v.pointer("/error/code").and_then(Value::as_str).unwrap_or("");
+                if let Some(p) = providers::account_problem("OpenAI", 0, code, msg) {
+                    return Err(anyhow::Error::new(p));
+                }
+                bail!("OpenAI Realtime: {msg}")
             }
             "conversation.item.input_audio_transcription.failed" => {
                 bail!(
@@ -579,6 +673,7 @@ const PAUSE_FRAMES: usize = 25; // 500 ms
 struct Chunked {
     tx: Sender<Input>,
     result: Receiver<anyhow::Result<String>>,
+    preview: Arc<parking_lot::Mutex<String>>,
 }
 
 impl AsrStream for Chunked {
@@ -594,17 +689,23 @@ impl AsrStream for Chunked {
             .recv_timeout(Duration::from_secs(300))
             .map_err(|_| anyhow!("tempo esgotado esperando a transcrição dos trechos"))?
     }
+
+    fn preview(&self) -> String {
+        self.preview.lock().clone()
+    }
 }
 
 impl Chunked {
-    fn start(settings: Settings) -> Self {
+    fn start(settings: Settings, segments: Option<Sender<String>>) -> Self {
         let (tx, rx) = unbounded();
         let (rtx, rrx) = bounded(1);
+        let preview = Arc::new(parking_lot::Mutex::new(String::new()));
+        let shared = preview.clone();
         let _ = std::thread::Builder::new().name("asr-chunks".into()).spawn(move || {
-            let r = chunk_worker(&settings, rx);
+            let r = chunk_worker(&settings, rx, segments, &shared);
             let _ = rtx.send(r);
         });
-        Self { tx, result: rrx }
+        Self { tx, result: rrx, preview }
     }
 }
 
@@ -710,7 +811,12 @@ impl Segmenter {
     }
 }
 
-fn chunk_worker(settings: &Settings, rx: Receiver<Input>) -> anyhow::Result<String> {
+fn chunk_worker(
+    settings: &Settings,
+    rx: Receiver<Input>,
+    segments: Option<Sender<String>>,
+    preview: &parking_lot::Mutex<String>,
+) -> anyhow::Result<String> {
     let language = (settings.language != "auto").then_some(settings.language.as_str());
     let base_hint = settings.dictionary.join(", ");
     let mut texts: Vec<String> = Vec::new();
@@ -733,7 +839,11 @@ fn chunk_worker(settings: &Settings, rx: Receiver<Input>) -> anyhow::Result<Stri
         let t0 = Instant::now();
         let text = providers::transcribe(settings, &AsrInput { wav: &wav, language, prompt: &hint })?;
         log::info!("trecho de {:.1}s transcrito em {} ms", duration_ms as f64 / 1000.0, t0.elapsed().as_millis());
-        Ok(Some(text).filter(|t| !t.trim().is_empty()))
+        let text = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+        if let (Some(t), Some(tx)) = (&text, &segments) {
+            let _ = tx.send(t.clone());
+        }
+        Ok(text)
     };
     loop {
         match rx.recv() {
@@ -742,6 +852,7 @@ fn chunk_worker(settings: &Settings, rx: Receiver<Input>) -> anyhow::Result<Stri
                     && let Some(t) = transcribe(&done, &texts)?
                 {
                     texts.push(t);
+                    *preview.lock() = texts.join(" ");
                 }
             }
             Ok(Input::End) => {

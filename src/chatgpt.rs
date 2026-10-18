@@ -86,12 +86,25 @@ fn save(settings: &mut Settings, c: &Credentials) {
     }
 }
 
+/// Cliente único, para reaproveitar a conexão entre ditados.
 fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .user_agent(concat!("Wisper/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("cliente HTTP")
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .pool_idle_timeout(Duration::from_secs(300))
+                .tcp_keepalive(Duration::from_secs(30))
+                .user_agent(concat!("Wisper/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("cliente HTTP")
+        })
+        .clone()
+}
+
+/// Abre a conexão com o ChatGPT de antemão (ao começar a gravar).
+pub fn prewarm() {
+    let _ = client().head(format!("{RESOURCE}/")).timeout(Duration::from_secs(5)).send();
 }
 
 fn decode_jwt(token: &str) -> anyhow::Result<Value> {
@@ -404,6 +417,11 @@ pub struct ChatModel {
     pub name: String,
 }
 
+/// Resposta crua da lista de modelos (diagnóstico).
+pub fn raw_models(token: &str) -> anyhow::Result<Value> {
+    Ok(client().get(format!("{RESOURCE}/models")).bearer_auth(token).send()?.json()?)
+}
+
 /// Modelos disponíveis para a conta (mantém a ordem do servidor).
 pub fn models(token: &str) -> anyhow::Result<Vec<ChatModel>> {
     let resp = client().get(format!("{RESOURCE}/models")).bearer_auth(token).send()?;
@@ -426,16 +444,23 @@ pub fn models(token: &str) -> anyhow::Result<Vec<ChatModel>> {
 
 /// Chamada à API Responses com `store: false` e `stream: true` (exigências do plano).
 pub fn complete(token: &str, model: &str, system: &str, user: &str) -> anyhow::Result<String> {
+    complete_with(token, model, system, user, None)
+}
+
+pub fn complete_with(token: &str, model: &str, system: &str, user: &str, effort: Option<&str>) -> anyhow::Result<String> {
     if model.is_empty() {
         bail!("Escolha um modelo do ChatGPT em \"Contas e IA\".");
     }
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "instructions": system,
         "input": [{ "role": "user", "content": [{ "type": "input_text", "text": user }] }],
         "store": false,
         "stream": true
     });
+    if let Some(e) = effort {
+        body["reasoning"] = json!({ "effort": e });
+    }
     let resp = client()
         .post(format!("{RESOURCE}/responses"))
         .bearer_auth(token)

@@ -15,18 +15,115 @@ use serde_json::{Value, json};
 
 use crate::settings::{AsrProvider, LlmProvider, Settings};
 
+/// Cliente único: as conexões ficam abertas entre um ditado e outro (sem refazer DNS,
+/// TCP e TLS a cada chamada, que custam 100–300 ms).
 fn client() -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("Wisper/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("cliente HTTP")
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(90))
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(300))
+                .tcp_keepalive(Duration::from_secs(30))
+                .user_agent(concat!("Wisper/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("cliente HTTP")
+        })
+        .clone()
+}
+
+/// Abre de antemão a conexão com os serviços na nuvem que este ditado vai usar (chamado
+/// ao começar a gravar), para a resposta não esperar pelo aperto de mão TLS.
+pub fn prewarm(settings: &Settings) {
+    let mut hosts: Vec<&str> = Vec::new();
+    let mut add = |h: &'static str| {
+        if !hosts.contains(&h) {
+            hosts.push(h);
+        }
+    };
+    match settings.llm_provider {
+        LlmProvider::Gemini => add("https://generativelanguage.googleapis.com/"),
+        LlmProvider::OpenAI => add("https://api.openai.com/"),
+        LlmProvider::Anthropic => add("https://api.anthropic.com/"),
+        LlmProvider::Groq => add("https://api.groq.com/"),
+        LlmProvider::ChatGpt => {
+            let _ = std::thread::Builder::new().name("prewarm".into()).spawn(crate::chatgpt::prewarm);
+        }
+        _ => {}
+    }
+    // Sem streaming, a gravação inteira vai para o reconhecedor ao soltar a tecla.
+    if !settings.stream_audio || matches!(settings.asr_provider, AsrProvider::Groq) {
+        match settings.asr_provider {
+            AsrProvider::Gemini => add("https://generativelanguage.googleapis.com/"),
+            AsrProvider::OpenAI => add("https://api.openai.com/"),
+            AsrProvider::Groq => add("https://api.groq.com/"),
+            _ => {}
+        }
+    }
+    for url in hosts {
+        let _ = std::thread::Builder::new().name("prewarm".into()).spawn(move || {
+            let t0 = std::time::Instant::now();
+            // Qualquer resposta serve: o que importa é a conexão ficar no pool.
+            if client().head(url).timeout(Duration::from_secs(5)).send().is_ok() {
+                log::debug!("conexão com {url} aberta em {} ms", t0.elapsed().as_millis());
+            }
+        });
+    }
+}
+
+/// Problema na conta do usuário (sem créditos, chave inválida): tentar de novo com o mesmo
+/// provedor não adianta, e a mensagem diz o que fazer.
+#[derive(Debug)]
+pub struct AccountProblem(pub String);
+
+impl std::fmt::Display for AccountProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AccountProblem {}
+
+/// Reconhece falta de créditos e chave inválida pelo código e pela mensagem do serviço.
+pub fn account_problem(provider: &str, status: u16, code: &str, msg: &str) -> Option<AccountProblem> {
+    let m = msg.to_lowercase();
+    let billing = match provider {
+        p if p.starts_with("OpenAI") => "platform.openai.com/settings/organization/billing",
+        p if p.starts_with("Claude") || p.starts_with("Anthropic") => "console.anthropic.com/settings/billing",
+        p if p.starts_with("Groq") => "console.groq.com/settings/billing",
+        _ => "",
+    };
+    let no_credits = ["insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached"].contains(&code)
+        || m.contains("no credits remaining")
+        || m.contains("exceeded your current quota")
+        || m.contains("credit balance is too low");
+    if no_credits {
+        let fix = if billing.is_empty() { String::new() } else { format!(" Adicione créditos em {billing} ou") };
+        return Some(AccountProblem(format!(
+            "Sua conta {provider} está sem créditos.{fix} troque o provedor em \"Contas e IA\"."
+        )));
+    }
+    let bad_key = status == 401
+        || ["invalid_api_key", "API_KEY_INVALID", "authentication_error"].contains(&code)
+        || m.contains("api key not valid")
+        || m.contains("incorrect api key");
+    bad_key.then(|| AccountProblem(format!("A chave de API do {provider} foi recusada. Confira a chave em \"Contas e IA\".")))
 }
 
 fn api_error(provider: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let msg = serde_json::from_str::<Value>(body)
-        .ok()
+    let v = serde_json::from_str::<Value>(body).ok();
+    let code = v
+        .as_ref()
+        .and_then(|v| {
+            v.pointer("/error/code")
+                .or_else(|| v.pointer("/error/type"))
+                .or_else(|| v.pointer("/error/details/0/reason"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+    let msg = v
         .and_then(|v| {
             v.pointer("/error/message")
                 .or_else(|| v.pointer("/error"))
@@ -34,6 +131,9 @@ fn api_error(provider: &str, status: reqwest::StatusCode, body: &str) -> anyhow:
                 .and_then(|m| m.as_str().map(str::to_string))
         })
         .unwrap_or_else(|| body.chars().take(300).collect());
+    if let Some(p) = account_problem(provider, status.as_u16(), &code, &msg) {
+        return anyhow::Error::new(p);
+    }
     let hint = match status.as_u16() {
         401 | 403 => " (verifique a chave de API)",
         404 => " (modelo ou endereço inexistente)",
@@ -260,6 +360,12 @@ fn gemini_call(api_key: &str, model: &str, body: &Value) -> anyhow::Result<Strin
 // ---------------------------------------------------------------- LLM
 
 pub fn complete(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
+    complete_with(settings, system, user, true)
+}
+
+/// `think = false` desliga o raciocínio dos modelos locais que o usam (o Gemma E2B/E4B
+/// responde em ~0,1 s em vez de ~1,1 s). Só vale para o servidor local; os demais ignoram.
+pub fn complete_with(settings: &Settings, system: &str, user: &str, think: bool) -> anyhow::Result<String> {
     match settings.llm_provider {
         LlmProvider::None => bail!("nenhum modelo de linguagem configurado"),
         LlmProvider::ChatGpt => {
@@ -275,7 +381,7 @@ pub fn complete(settings: &Settings, system: &str, user: &str) -> anyhow::Result
             });
             gemini_call(&k, &settings.llm_model(), &body)
         }
-        _ => openai_chat(settings, system, user),
+        _ => openai_chat(settings, system, user, think),
     }
 }
 
@@ -334,7 +440,7 @@ fn anthropic(settings: &Settings, system: &str, user: &str) -> anyhow::Result<St
 }
 
 /// Chat Completions compatível com OpenAI (OpenAI, Groq, Ollama, LM Studio, OpenRouter...).
-fn openai_chat(settings: &Settings, system: &str, user: &str) -> anyhow::Result<String> {
+fn openai_chat(settings: &Settings, system: &str, user: &str, think: bool) -> anyhow::Result<String> {
     let (base, key_id) = openai_base(settings, false)?;
     let model = settings.llm_model();
     if model.trim().is_empty() {
@@ -350,6 +456,9 @@ fn openai_chat(settings: &Settings, system: &str, user: &str) -> anyhow::Result<
     // Limpeza de texto não precisa de criatividade; modelos locais variam muito com a temperatura padrão.
     if matches!(settings.llm_provider, LlmProvider::Local | LlmProvider::Ollama) {
         body["temperature"] = json!(0.2);
+    }
+    if settings.llm_provider == LlmProvider::Local && settings.local_llm().reasoning && !think {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
     if settings.llm_provider == LlmProvider::OpenAI && (model.starts_with("gpt-5") || model.starts_with('o')) {
         body["reasoning_effort"] = json!("low");

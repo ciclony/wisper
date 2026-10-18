@@ -254,6 +254,9 @@ pub struct Settings {
     pub stream_audio: bool,
     /// Enviar o áudio à nuvem em Ogg Opus em vez de WAV.
     pub compress_audio: bool,
+    /// Dispensa a IA de formatação quando o reconhecedor já entrega o texto pronto
+    /// (Gemini Live no modo SMART) e o estilo não pede mudança de tom.
+    pub skip_format_when_clean: bool,
 
     /// Identificador opaco desta máquina para o "Sign in with ChatGPT" (urn:uuid:...).
     pub chatgpt_host_id: String,
@@ -316,6 +319,7 @@ impl Default for Settings {
             preload_local: true,
             stream_audio: true,
             compress_audio: true,
+            skip_format_when_clean: true,
             chatgpt_host_id: String::new(),
             chatgpt_model: String::new(),
             chatgpt_client_id: String::new(),

@@ -72,16 +72,34 @@ Como nos dois apps analisados, o áudio sai do computador **enquanto você fala*
 
 - Se o streaming falhar (rede, cota, servidor), o ditado não se perde: o app transcreve a gravação completa do jeito normal.
 - Trechos sem voz não são enviados, o que evita que o Whisper "invente" texto no silêncio.
-- **Opus**: nos envios de arquivo para a nuvem (OpenAI, Groq e Gemini), o áudio vai em Ogg Opus a 24 kbit/s. A [libopus](https://opus-codec.org) 1.5.2 oficial está em `third_party/opus` e é compilada pelo `build.rs` com o compilador C do próprio Rust, sem CMake. Se o servidor recusar o formato, o app reenvia em WAV. A IA local sempre recebe o áudio original.
-- As duas opções ficam em **Configurações → Voz e idioma** e vêm ligadas.
+- **Opus**: nos envios de arquivo para a nuvem (OpenAI, Groq e Gemini), o áudio vai em Ogg Opus a 24 kbit/s. A [libopus](https://opus-codec.org) 1.5.2 oficial está em `third_party/opus` e é compilada pelo `build.rs` com o compilador C do próprio Rust, sem CMake, com as rotinas SSE4.1/AVX2 escolhidas em tempo de execução conforme o processador (~3 ms por segundo de áudio). Se o servidor recusar o formato, o app reenvia em WAV. A IA local sempre recebe o áudio original.
+- As opções ficam em **Configurações → Voz e idioma** e vêm ligadas.
+- **Texto na tela durante a fala**: a barra flutuante mostra, num balão acima dela, o fim do que já foi reconhecido (texto provisório do Gemini Live ou trechos já transcritos).
 
-Medido com a fala de 16 s (Gemini) e uma de 64 s (local), contando a partir do momento em que a tecla é solta:
+### Formatação mais rápida
 
-| Configuração | Sem streaming | Com streaming |
-|---|---|---|
-| Gemini (voz) + Gemini Flash-Lite (texto), 16 s | 2,2–3,8 s (chamada única) | **1,3–1,5 s** (texto transcrito em 0,44 s) |
-| Whisper local + Gemma 12B, 64 s | 2,6 s | **1,65–1,9 s** (texto transcrito em 0–0,14 s) |
-| Opus, 64 s de áudio | WAV 2.006 KB | **151 KB** (~0,4 s para comprimir) |
+A etapa que mais pesava depois do streaming era a IA de formatação. Agora:
+
+- **Formatação durante a fala** (Whisper local, Groq, servidor compatível): cada grupo de trechos (≥ 20 palavras, terminando em fim de frase) já passa pela IA enquanto você continua falando. Se o trecho seguinte começar corrigindo o anterior ("não, quer dizer…", "na verdade…"), os dois são refeitos juntos. Ao soltar a tecla só falta o último grupo. Qualquer problema (grupo com tamanho estranho, falha) volta para a formatação do ditado inteiro.
+- **Raciocínio só quando ajuda** (Gemma E2B/E4B): o modelo só "pensa" quando há autocorreção ou enumeração no ditado e o texto tem até 80 palavras; no resto responde direto, cerca de 10 vezes mais rápido. Antes, o raciocínio esgotava o limite em textos longos e vazava para o texto (anotações em markdown) ou cortava parte do ditado; agora uma saída assim é refeita sem raciocínio e, em último caso, entra a transcrição limpa.
+- **Formatação dispensada com o Gemini Live** (opção "Pular a formatação quando o texto já vem pronto"): no modo SMART o texto já chega pontuado, sem vícios e com as autocorreções aplicadas; nos testes saiu idêntico ao da IA de formatação. Os estilos formal, muito casual e técnico continuam passando pela IA.
+- **Conexões reaproveitadas**: um único cliente HTTP mantém as conexões abertas entre ditados, e a conexão com o serviço de texto é aberta ao começar a gravar.
+- **Sem créditos ou chave recusada**: a mensagem diz o que fazer (com o link de cobrança do serviço), e o app não tenta de novo com a gravação inteira, que falharia do mesmo jeito.
+
+Medido na RTX 5070 Ti, com fala simulada em tempo real, contando a partir do momento em que a tecla é solta (texto final, já formatado):
+
+| Configuração | Antes do streaming | Streaming | Agora |
+|---|---|---|---|
+| Gemini Live + Gemini Flash-Lite, 16 s | 2,2–3,8 s | 1,3–1,5 s | **0,5–0,6 s** (formatação dispensada) |
+| Gemini Live + Gemini Flash-Lite, 69 s | — | 2,0 s | **0,85–0,95 s** |
+| Whisper local + Gemma E2B, 16 s | — | 1,4 s | **0,2–0,3 s** |
+| Whisper local + Gemma E2B, 69 s | — | 1,2 s | **0,00 s** (formatado durante a fala) |
+| Whisper local + Gemma 12B, 69 s | 2,6 s (64 s) | 1,65–1,9 s (64 s) | **0,00 s** |
+| Whisper local + Gemma 12B, 16 s com autocorreção | — | — | **0,39 s** |
+| Whisper local + ChatGPT, 69 s | 4–5 s | — | **1,0 s** |
+| Opus, 69 s de áudio | WAV 2.158 KB | 165 KB | 165 KB em **0,2 s** (SSE4.1/AVX2) |
+
+Nas 41 transcrições reais do histórico, a formatação com o Gemma E2B caiu de 1,5 s para **0,38 s** em média, sem as saídas quebradas que o raciocínio produzia em textos longos.
 
 ## Provedores de IA e contas
 
@@ -163,21 +181,22 @@ selftest.rs    autotestes de desenvolvimento
 
 ```powershell
 cargo test                                            # unidades: atalhos, snippets, espaçamento, acabamento do texto, Opus, reamostragem, detector de voz
-cargo test screenshots -- --ignored                  # renderiza Configurações (claro/escuro) fora da tela em target\screenshots, sem abrir janela
+cargo test screenshots -- --ignored                  # Configurações e barra flutuante (claro/escuro) fora da tela em target\screenshots, checagem de acessibilidade e cliques nos interruptores (com dados temporários)
 .\target\debug\wisper.exe --selftest keys mic overlay
 .\target\debug\wisper.exe --selftest local            # sobe whisper-server + llama-server na GPU
 .\target\debug\wisper.exe --selftest real asr=Local llm=Local tools\audio\ditado.wav tools\audio\lista.wav tools\audio\comando.wav
-.\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados (fala simulada em tempo real; "nostream" e "wav" desligam streaming e Opus)
+.\target\debug\wisper.exe --selftest real tools\audio\ditado.wav   # com os provedores/chaves configurados (fala simulada em tempo real; "nostream", "wav", "nolivefmt" e "noprewarm" desligam streaming, Opus, formatação durante a fala e conexão antecipada; "localllm=gemma-4-12b" troca o modelo local)
 .\target\debug\wisper.exe --selftest realtime-mock    # cliente do OpenAI Realtime contra um servidor simulado
 $env:WISPER_WS_TRACE=1; .\target\debug\wisper.exe --selftest real asr=OpenAI tools\audio\ditado.wav  # mostra os tipos de evento do WebSocket (só build de debug)
 .\target\debug\wisper.exe --selftest opus tools\audio\ditado.wav  # tamanho e tempo da compressão
 .\target\debug\wisper.exe --selftest live-lab model=gemini-3.5-transcribe-live tools\audio\ditado.wav  # mensagens cruas do Gemini Live
 .\target\debug\wisper.exe --selftest chatgpt-flow     # callback OAuth simulado (use WISPER_NO_BROWSER=1)
-.\target\debug\wisper.exe --selftest history n=20 out=replay.txt   # refaz a formatação das últimas transcrições reais
+.\target\debug\wisper.exe --selftest history n=20 out=replay.txt   # refaz a formatação das últimas transcrições reais ("think=on|off" força o raciocínio do modelo local)
+.\target\debug\wisper.exe --selftest chatgpt-lab      # latência do ChatGPT por nível de raciocínio
 .\target\debug\wisper.exe --selftest autostart mic-each hook
 ```
 
-- `tools/audio/` tem frases de teste em português geradas pela voz do Windows (`gen.ps1`). Elas cobrem vícios de fala, autocorreção, lista, comando e "escreva um e-mail".
+- `tools/audio/` tem frases de teste em português geradas pela voz do Windows (`gen.ps1`; `longo.ps1` gera um ditado de ~70 s com pausas e uma autocorreção logo depois de uma pausa). Elas cobrem vícios de fala, autocorreção, lista, comando e "escreva um e-mail".
 - Para a interface: `tools/simkeys.ps1` (teclas marcadas, aceitas pelo hook só em debug), `tools/textbox.ps1`, `tools/shot.ps1` e `tools/mock_ai.py`.
 - Variáveis de debug:
   - `WISPER_DATA_DIR`: outra pasta de dados;
@@ -200,9 +219,9 @@ Verificado de ponta a ponta no app real:
 
 ## Limitações conhecidas e próximos passos
 
-- **OpenAI Realtime**: implementado segundo a documentação e testado contra um servidor simulado (protocolo, 24 kHz, erros), mas ainda não contra a OpenAI de verdade, por falta de uma chave.
-- **Opus sem SIMD**: a libopus é compilada em C puro (~6 ms por segundo de áudio). Com o streaming ligado isso quase não aparece; os trechos são comprimidos durante a fala.
-- **Texto parcial na tela**: o Gemini Live já manda o texto provisório enquanto você fala, mas a barra flutuante ainda não o mostra.
+- **OpenAI Realtime**: o servidor real aceitou a conexão, a chave e a configuração da sessão (taxa, modelo e vocabulário são validados antes da cobrança), mas recusou transcrever porque a conta está sem créditos. Falta ver uma transcrição de volta.
+- **Gemini Live às vezes se atrasa**: em 2 de cerca de 15 ditados de teste o servidor fica para trás do tempo real e não fecha o turno. O app espera 5 s e transcreve a gravação inteira.
+- **Gemma E2B e autocorreções**: mesmo pensando, o modelo pequeno às vezes não aplica a autocorreção ("amanhã, quer dizer, sexta"). O Gemma 12B acerta e, com a formatação durante a fala, ficou rápido.
 - **Aprender com as correções**: observar o campo após colar e sugerir palavras para o dicionário.
 - **Fallback entre provedores**: se um passar do tempo limite, tentar outro, em "corrida".
 - **Esc durante o processamento**: hoje não interrompe; só cancela a gravação.
