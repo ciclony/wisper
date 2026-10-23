@@ -719,37 +719,6 @@ impl WisperApp {
             muted(ui, "Dica: separe várias palavras com vírgula.");
         });
         ui.add_space(12.0);
-        let suggestions = self.settings().dictionary_suggestions;
-        if !suggestions.is_empty() {
-            let mut action = None;
-            card(ui, |ui| {
-                section_title(ui, icon::BOLT, "Sugestões das suas correções");
-                muted(ui, "Palavras que você corrigiu depois de um ditado. Adicione para o Wisper acertar da próxima vez.");
-                ui.add_space(6.0);
-                for (i, w) in suggestions.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(semibold(w, 14.5));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_button(ui, None, "Ignorar").clicked() {
-                                action = Some((i, false));
-                            }
-                            if primary_button(ui, "Adicionar").clicked() {
-                                action = Some((i, true));
-                            }
-                        });
-                    });
-                }
-            });
-            if let Some((i, add)) = action {
-                self.edit(&ctx, |s| {
-                    if i < s.dictionary_suggestions.len() {
-                        let w = s.dictionary_suggestions.remove(i);
-                        if add { s.dictionary.push(w) } else { s.dictionary_ignored.push(w) }
-                    }
-                });
-            }
-            ui.add_space(12.0);
-        }
         let words = self.settings().dictionary;
         if words.is_empty() {
             muted(ui, "Seu dicionário está vazio.");
@@ -765,7 +734,8 @@ impl WisperApp {
         });
         if let Some(i) = remove {
             self.edit(&ctx, |s| {
-                s.dictionary.remove(i);
+                let w = s.dictionary.remove(i);
+                s.dictionary_ignored.push(w);
             });
         }
     }
@@ -1724,7 +1694,7 @@ impl WisperApp {
             setting_row(
                 ui,
                 "Aprender com suas correções",
-                "Depois de um ditado, relê o campo por até 1 minuto. Palavras que você corrigir aparecem como sugestão no Dicionário. O texto lido não é salvo nem enviado.",
+                "Depois de um ditado, relê o campo por até 1 minuto. Palavras que você corrigir entram sozinhas no Dicionário (remova as que não quiser). O texto lido não é salvo nem enviado.",
                 |ui| {
                     toggle(ui, &mut learn);
                 },
@@ -1969,18 +1939,17 @@ mod screenshots {
         assert!(!saved.skip_format_when_clean, "pular formatação não foi desligado");
     }
 
-    /// Página "Sobre" e sugestões do Dicionário, em `target/screenshots`.
+    /// Página "Sobre" e Dicionário, em `target/screenshots`.
     #[test]
     #[ignore = "gera capturas de tela"]
     fn about_and_suggestions() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings::default();
-        settings.dictionary = vec!["PickForge".into()];
-        settings.dictionary_suggestions = vec!["Kubernetes".into(), "Lívia".into()];
+        settings.dictionary = vec!["PickForge".into(), "Kubernetes".into(), "Lívia".into()];
         let mut h = harness(settings.clone(), Page::About, 740.0);
         h.render().expect("render").save(dir.join("sobre.png")).unwrap();
         let mut h = harness(settings, Page::Dictionary, 740.0);
-        h.render().expect("render").save(dir.join("dicionario-sugestoes.png")).unwrap();
+        h.render().expect("render").save(dir.join("dicionario.png")).unwrap();
     }
 }

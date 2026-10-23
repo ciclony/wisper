@@ -236,11 +236,11 @@ pub struct Settings {
     pub autostart: bool,
 
     pub dictionary: Vec<String>,
-    /// Termos aprendidos com as correções do usuário, aguardando aprovação.
+    /// Legado: sugestões pendentes de versões anteriores; `load` as move para `dictionary`.
     pub dictionary_suggestions: Vec<String>,
-    /// Sugestões recusadas (não voltam a aparecer).
+    /// Palavras removidas pelo usuário: o aprendizado automático não as adiciona de novo.
     pub dictionary_ignored: Vec<String>,
-    /// Reler o campo depois do ditado para sugerir palavras corrigidas.
+    /// Reler o campo depois do ditado e adicionar ao dicionário as palavras corrigidas.
     pub learn_corrections: bool,
     pub snippets: Vec<Snippet>,
     pub style_rules: Vec<StyleRule>,
@@ -366,10 +366,13 @@ fn settings_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(settings_path())
+        let mut s: Self = std::fs::read_to_string(settings_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let pending = std::mem::take(&mut s.dictionary_suggestions);
+        s.dictionary.extend(pending);
+        s
     }
 
     pub fn save(&self) {

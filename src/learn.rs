@@ -1,7 +1,8 @@
 //! Aprende com as correções do usuário: depois de um ditado, relê o campo em foco por
 //! algum tempo (UI Automation, sem simular teclas) e compara com o texto inserido. Palavras
-//! trocadas por outras parecidas (ex.: "cubernetes" → "Kubernetes") viram sugestões para o
-//! Dicionário. O texto lido fica só na memória; apenas a palavra sugerida é salva.
+//! trocadas por outras parecidas (ex.: "cubernetes" → "Kubernetes") entram sozinhas no
+//! Dicionário, com um aviso na barra flutuante. O texto lido fica só na memória; apenas a
+//! palavra aprendida é salva.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ const WATCH_FOR: Duration = Duration::from_secs(60);
 const READ_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_WORDS: usize = 400;
 
-/// Acompanha o campo onde `inserted` acabou de ser colado e guarda as sugestões encontradas.
+/// Acompanha o campo onde `inserted` acabou de ser colado e aprende as palavras corrigidas.
 pub fn watch(shared: Shared, inserted: String) {
     std::thread::spawn(move || {
         let hwnd = context::foreground().hwnd;
@@ -36,23 +37,25 @@ pub fn watch(shared: Shared, inserted: String) {
         if found.is_empty() {
             return;
         }
-        let added = {
+        let added: Vec<String> = {
             let mut s = shared.settings.write();
-            let mut added = 0;
+            let mut added = Vec::new();
             for term in found {
-                let known = s.dictionary.iter().chain(&s.dictionary_suggestions).chain(&s.dictionary_ignored);
+                // Removidas pelo usuário (`dictionary_ignored`) não voltam.
+                let known = s.dictionary.iter().chain(&s.dictionary_ignored);
                 if !known.into_iter().any(|k| k.to_lowercase() == term.to_lowercase()) {
-                    s.dictionary_suggestions.push(term);
-                    added += 1;
+                    s.dictionary.push(term.clone());
+                    added.push(term);
                 }
             }
-            if added > 0 {
+            if !added.is_empty() {
                 s.save();
             }
             added
         };
-        if added > 0 {
-            log::info!("{added} sugestão(ões) nova(s) para o dicionário");
+        if !added.is_empty() {
+            log::info!("{} palavra(s) aprendida(s) para o dicionário", added.len());
+            shared.overlay.notice(&format!("Adicionado ao dicionário: {}", added.join(", ")));
             shared.repaint.request_repaint();
         }
     });

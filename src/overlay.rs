@@ -39,6 +39,8 @@ pub enum Phase {
     Processing,
     Success,
     Error,
+    /// Aviso curto com o texto de `preview` (ex.: palavra aprendida).
+    Notice,
 }
 
 struct Model {
@@ -81,6 +83,17 @@ impl Overlay {
         if m.preview != text {
             m.preview = text.to_string();
         }
+    }
+
+    /// Mostra um aviso rápido, sem atrapalhar uma gravação ou processamento em andamento.
+    pub fn notice(&self, text: &str) {
+        let mut m = self.model.lock();
+        if matches!(m.phase, Phase::Recording { .. } | Phase::Processing) {
+            return;
+        }
+        m.phase = Phase::Notice;
+        m.since = Instant::now();
+        m.preview = text.to_string();
     }
 
     pub fn set_dark(&self, dark: bool) {
@@ -322,6 +335,7 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
             let age = since.elapsed();
             if (phase == Phase::Success && age > Duration::from_millis(900))
                 || (phase == Phase::Error && age > Duration::from_millis(2600))
+                || (phase == Phase::Notice && age > Duration::from_millis(3500))
             {
                 phase = Phase::Hidden;
             }
@@ -379,7 +393,7 @@ unsafe fn run(model: Arc<Mutex<Model>>, level: Level) {
             if let Some(sf) = &surface {
                 let t = start.elapsed().as_secs_f32();
                 let text = match (&mut mask, phase) {
-                    (Some(m), Phase::Recording { .. }) if !preview.trim().is_empty() => {
+                    (Some(m), Phase::Recording { .. } | Phase::Notice) if !preview.trim().is_empty() => {
                         m.render(&preview, (BASE_W - 80.0) * scale);
                         Some(&*m)
                     }
@@ -506,7 +520,7 @@ fn draw(c: &mut Canvas, s: f32, width: f32, phase: Phase, dark: bool, bars: &Vec
                 c.fill(bbox, col, |x, y| gfx::sd_circle(x, y, x0, y0, 3.6 * s));
             }
         }
-        Phase::Success => {
+        Phase::Success | Phase::Notice => {
             let g = Rgba::hex(0x22C55E, 1.0);
             c.fill(bbox, g, |x, y| {
                 let a = gfx::sd_segment(x, y, cx - 7.0 * s, cy + 0.5 * s, cx - 2.0 * s, cy + 5.5 * s, 1.7 * s);
@@ -546,9 +560,15 @@ mod screenshots {
         mask.render(text, (BASE_W - 80.0) * s);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
         std::fs::create_dir_all(&dir).unwrap();
-        for (dark, name) in [(false, "overlay-claro.png"), (true, "overlay-escuro.png")] {
+        let mut notice = unsafe { TextMask::new(((BASE_W - 80.0) * s) as i32, (TEXT_PX * 2.0 * s) as i32, TEXT_PX * s) }.unwrap();
+        notice.render("Adicionado ao dicionário: Kubernetes", (BASE_W - 80.0) * s);
+        for (dark, name, phase, width, m) in [
+            (false, "overlay-claro.png", Phase::Recording { locked: false, command: false }, 168.0, &mask),
+            (true, "overlay-escuro.png", Phase::Recording { locked: false, command: false }, 168.0, &mask),
+            (true, "overlay-aviso.png", Phase::Notice, 56.0, &notice),
+        ] {
             let mut c = Canvas::new(w, h);
-            draw(&mut c, s, 168.0, Phase::Recording { locked: false, command: false }, dark, &bars, 0.3, Some(&mask));
+            draw(&mut c, s, width, phase, dark, &bars, 0.3, Some(m));
             // Fundo para ver a transparência.
             let bg = if dark { [32u8, 34, 40] } else { [225u8, 228, 232] };
             let rgba = c.to_rgba();

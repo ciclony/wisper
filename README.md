@@ -29,7 +29,7 @@ Feito 100% em **Rust**, sem Electron:
 - **Contexto da tela** via UI Automation: app, título da janela, texto antes/depois do cursor e seleção. Campos de senha são ignorados e o recurso pode ser desligado.
 - **Estilos por app**: Slack casual, Outlook formal, VS Code técnico… As regras são editáveis.
 - **Dicionário pessoal** (nomes e jargões) e **atalhos de texto** (frase-gatilho → texto completo).
-- **Aprende com as suas correções**: depois de um ditado, relê o campo por até 1 minuto (UI Automation, sem simular teclas). Se você trocar uma palavra por outra parecida ("cubernetes" → "Kubernetes", "livia" → "Lívia"), ela aparece como sugestão no Dicionário. Reescritas, pontuação e texto novo são ignorados; o texto lido não é salvo nem enviado (desligável em **Configurações → Privacidade**).
+- **Aprende com as suas correções**: depois de um ditado, relê o campo por até 1 minuto (UI Automation, sem simular teclas). Se você trocar uma palavra por outra parecida ("cubernetes" → "Kubernetes", "livia" → "Lívia"), ela entra sozinha no Dicionário e a barra flutuante avisa ("Adicionado ao dicionário: Kubernetes"). Se você remover a palavra, ela não é aprendida de novo. Reescritas, pontuação e texto novo são ignorados; o texto lido não é salvo nem enviado (desligável em **Configurações → Privacidade**).
 - **Inserção** por colagem, preservando a área de transferência original (todos os formatos) e fora do histórico Win+V, ou por digitação Unicode.
 - **Histórico local** (SQLite) com busca, transcrição original e estatísticas: palavras, ppm e tempo economizado. Também dá para **reprocessar a última gravação**.
 - **Barra flutuante** que nunca rouba o foco. Mostra a onda da voz, o modo mãos-livres (cadeado), o modo comando, o processamento e o resultado.
@@ -252,7 +252,6 @@ Verificado de ponta a ponta no app real:
 - **OpenAI Realtime**: o servidor real aceitou a conexão, a chave e a configuração da sessão (taxa, modelo e vocabulário são validados antes da cobrança), mas recusou transcrever porque a conta está sem créditos. Falta ver uma transcrição de volta.
 - **Gemini Live às vezes se atrasa**: em 2 de cerca de 15 ditados de teste o servidor ficou para trás do tempo real. A transcrição de reserva começa 1,5 s depois de soltar a tecla; nesses casos o texto sai em ~2–3 s em vez de < 1 s.
 - **Gemma E2B e autocorreções**: mesmo pensando, o modelo pequeno às vezes não aplica a autocorreção ("amanhã, quer dizer, sexta"). O Gemma 12B acerta e, com a formatação durante a fala, ficou rápido.
-- **Aprender com as correções**: observar o campo após colar e sugerir palavras para o dicionário.
 - **Esc durante o processamento**: hoje não interrompe; só cancela a gravação.
 - **Interface**: só em português; sons de início e fim ainda não existem.
 - **Distribuição**: falta assinatura digital (certificado de assinatura de código) e atualização automática (endereço público para as versões).
