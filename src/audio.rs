@@ -265,23 +265,60 @@ fn audio_thread(rx: Receiver<Cmd>, level: Level, buffer: Arc<Mutex<Buffer>>) {
     }
 }
 
+/// Captura contínua para reuniões: o microfone ou, com `loopback`, o som que sai do PC
+/// (o WASAPI grava um dispositivo de saída quando aberto como entrada).
+/// O stream não é `Send`: mantenha-o vivo na thread que o criou.
+pub fn open_capture(loopback: bool, device: Option<&str>) -> anyhow::Result<(cpal::Stream, Drain)> {
+    let buffer = Arc::new(Mutex::new(Buffer { samples: Vec::new(), rate: TARGET_RATE }));
+    let stream = if loopback {
+        let dev = cpal::default_host().default_output_device().context("nenhuma saída de som encontrada")?;
+        let supported = dev.default_output_config().context("saída de som sem configuração")?;
+        build_any(&dev, supported, buffer.clone(), Level::default())?
+    } else {
+        open_stream(device, buffer.clone(), Level::default())?
+    };
+    stream.play().context("não foi possível iniciar a captura")?;
+    Ok((stream, Drain { buffer, resampler: None }))
+}
+
+/// Leitor que esvazia o buffer a cada leitura (gravações longas não acumulam memória).
+pub struct Drain {
+    buffer: Arc<Mutex<Buffer>>,
+    resampler: Option<StreamResampler>,
+}
+
+impl Drain {
+    /// Amostras novas em 16 kHz.
+    pub fn read(&mut self) -> Vec<f32> {
+        let (chunk, rate) = {
+            let mut b = self.buffer.lock();
+            (std::mem::take(&mut b.samples), b.rate)
+        };
+        self.resampler.get_or_insert_with(|| StreamResampler::new(rate, TARGET_RATE)).process(&chunk)
+    }
+}
+
 fn open_stream(device: Option<&str>, buffer: Arc<Mutex<Buffer>>, level: Level) -> anyhow::Result<cpal::Stream> {
     let dev = find_device(device).context("nenhum microfone encontrado")?;
     let supported = dev.default_input_config().context("microfone sem configuração de entrada")?;
+    let stream = build_any(&dev, supported, buffer, level)?;
+    stream.play().context("não foi possível iniciar o microfone")?;
+    Ok(stream)
+}
+
+fn build_any(dev: &cpal::Device, supported: cpal::SupportedStreamConfig, buffer: Arc<Mutex<Buffer>>, level: Level) -> anyhow::Result<cpal::Stream> {
     let config: cpal::StreamConfig = supported.config();
     buffer.lock().rate = config.sample_rate;
     let channels = config.channels as usize;
 
-    let stream = match supported.sample_format() {
-        SampleFormat::F32 => build::<f32>(&dev, &config, channels, buffer, level)?,
-        SampleFormat::I16 => build::<i16>(&dev, &config, channels, buffer, level)?,
-        SampleFormat::I32 => build::<i32>(&dev, &config, channels, buffer, level)?,
-        SampleFormat::U16 => build::<u16>(&dev, &config, channels, buffer, level)?,
-        SampleFormat::U8 => build::<u8>(&dev, &config, channels, buffer, level)?,
+    Ok(match supported.sample_format() {
+        SampleFormat::F32 => build::<f32>(dev, &config, channels, buffer, level)?,
+        SampleFormat::I16 => build::<i16>(dev, &config, channels, buffer, level)?,
+        SampleFormat::I32 => build::<i32>(dev, &config, channels, buffer, level)?,
+        SampleFormat::U16 => build::<u16>(dev, &config, channels, buffer, level)?,
+        SampleFormat::U8 => build::<u8>(dev, &config, channels, buffer, level)?,
         other => return Err(anyhow!("formato de áudio não suportado: {other:?}")),
-    };
-    stream.play().context("não foi possível iniciar o microfone")?;
-    Ok(stream)
+    })
 }
 
 fn build<T>(

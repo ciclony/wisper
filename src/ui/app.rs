@@ -23,6 +23,7 @@ use crate::settings::{AsrProvider, InsertMethod, LlmProvider, Settings, Snippet,
 pub enum Page {
     Home,
     History,
+    Meetings,
     Dictionary,
     Snippets,
     Styles,
@@ -32,9 +33,10 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [(Page, char, &'static str); 8] = [
+    const ALL: [(Page, char, &'static str); 9] = [
         (Page::Home, icon::HOME, "Início"),
         (Page::History, icon::HISTORY, "Histórico"),
+        (Page::Meetings, icon::PEOPLE, "Reuniões"),
         (Page::Dictionary, icon::BOOK, "Dicionário"),
         (Page::Snippets, icon::SNIPPET, "Atalhos de texto"),
         (Page::Styles, icon::STYLE, "Estilos"),
@@ -96,6 +98,7 @@ pub struct WisperApp {
     /// Volta a rolagem ao topo na próxima renderização (troca de página).
     scroll_top: bool,
     chat: Arc<Mutex<ChatState>>,
+    meeting: crate::meeting::Session,
 }
 
 #[derive(Default)]
@@ -160,6 +163,7 @@ impl WisperApp {
             pending_use: Vec::new(),
             scroll_top: false,
             chat: Arc::default(),
+            meeting: crate::meeting::Session::default(),
         }
     }
 
@@ -287,7 +291,7 @@ impl eframe::App for WisperApp {
         self.refresh_history(false);
         let p = palette(&ctx);
         let phase = self.shared.status.lock().phase;
-        if phase != UiPhase::Idle || self.capturing.is_some() {
+        if phase != UiPhase::Idle || self.capturing.is_some() || self.meeting.lock().recording {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
@@ -311,6 +315,7 @@ impl eframe::App for WisperApp {
                     match self.page {
                         Page::Home => self.page_home(ui, phase),
                         Page::History => self.page_history(ui),
+                        Page::Meetings => self.page_meetings(ui),
                         Page::Dictionary => self.page_dictionary(ui),
                         Page::Snippets => self.page_snippets(ui),
                         Page::Styles => self.page_styles(ui),
@@ -675,6 +680,95 @@ impl WisperApp {
         for e in &items {
             self.entry_card(ui, e, true);
         }
+    }
+
+    // ------------------------------------------------------------------- Reuniões
+
+    fn page_meetings(&mut self, ui: &mut egui::Ui) {
+        use crate::meeting::{self, Who};
+        let p = palette(ui.ctx());
+        page_header(
+            ui,
+            "Reuniões",
+            "Grava o seu microfone e o som do computador (as outras pessoas da chamada), transcreve e resume. Funciona com Teams, Zoom, Meet ou qualquer outro app.",
+        );
+        let (recording, busy, started, error, lines) = {
+            let l = self.meeting.lock();
+            (l.recording, l.busy.clone(), l.started, l.error.clone(), l.lines.clone())
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                if recording {
+                    let secs = started.map_or(0, |t| (chrono::Local::now() - t).num_seconds().max(0));
+                    ui.label(RichText::new("●").size(16.0).color(p.danger));
+                    ui.label(semibold(format!("Gravando · {:02}:{:02}", secs / 60, secs % 60), 15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, "Parar e resumir").clicked() {
+                            meeting::stop(&self.meeting);
+                        }
+                    });
+                } else if let Some(step) = &busy {
+                    ui.spinner();
+                    ui.label(RichText::new(step).color(p.text_muted));
+                } else if primary_button(ui, "Iniciar gravação").clicked() {
+                    meeting::start(&self.meeting, self.shared.overlay.clone(), ui.ctx().clone());
+                }
+            });
+            ui.add_space(4.0);
+            muted(ui, "Avise os participantes de que a reunião está sendo gravada. Use fone de ouvido: sem ele, o microfone também capta as outras pessoas.");
+        });
+        if let Some(e) = &error {
+            ui.add_space(8.0);
+            if banner(ui, BannerKind::Error, e) {
+                self.meeting.lock().error = None;
+            }
+        }
+        if !lines.is_empty() {
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                section_title(ui, icon::HISTORY, "Transcrição");
+                for l in &lines {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{:02}:{:02}", l.at / 60, l.at % 60)).size(12.5).color(p.text_muted));
+                        let color = if l.who == Who::Me { p.accent } else { p.success };
+                        ui.label(semibold(l.who.label(), 13.5).color(color));
+                        ui.label(RichText::new(&l.text).size(14.0).color(p.text));
+                    });
+                }
+            });
+        }
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, icon::BOOK, "Reuniões salvas");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
+                        let _ = std::fs::create_dir_all(meeting::dir());
+                        let _ = std::process::Command::new("explorer").arg(meeting::dir()).spawn();
+                    }
+                });
+            });
+            let mut files: Vec<_> = std::fs::read_dir(meeting::dir())
+                .map(|d| d.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect())
+                .unwrap_or_default();
+            files.sort();
+            files.reverse();
+            if files.is_empty() {
+                muted(ui, "Nenhuma reunião gravada ainda.");
+            }
+            for f in files.iter().take(30) {
+                let name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                setting_row(ui, &name, "", |ui| {
+                    if icon_button(ui, icon::COPY, "Copiar").clicked() {
+                        ui.ctx().copy_text(std::fs::read_to_string(f).unwrap_or_default());
+                        self.shared.status.lock().notice = Some("Reunião copiada.".into());
+                    }
+                    if icon_button(ui, icon::LINK, "Abrir").clicked() {
+                        let _ = std::process::Command::new("explorer").arg(f).spawn();
+                    }
+                });
+            }
+        });
     }
 
     // ------------------------------------------------------------------- Dicionário
@@ -1948,5 +2042,19 @@ mod screenshots {
         // Início com as configurações do usuário (sem salvá-las).
         let mut h = harness(Settings::load(), Page::Home, 740.0);
         h.render().expect("render").save(dir.join("inicio.png")).unwrap();
+        // Reunião em andamento.
+        let mut h = harness(Settings::default(), Page::Meetings, 740.0);
+        {
+            use crate::meeting::{Line, Who};
+            let mut l = h.state_mut().meeting.lock();
+            l.recording = true;
+            l.started = Some(chrono::Local::now() - chrono::Duration::seconds(754));
+            l.lines = vec![
+                Line { at: 2, who: Who::Others, text: "Bom dia a todos. Vamos revisar o lançamento da versão 2.".into() },
+                Line { at: 14, who: Who::Me, text: "Concordo com sexta-feira, eu reviso os testes até quinta.".into() },
+            ];
+        }
+        h.run_steps(2);
+        h.render().expect("render").save(dir.join("reunioes.png")).unwrap();
     }
 }

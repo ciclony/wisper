@@ -14,6 +14,7 @@ mod install;
 mod keys;
 mod learn;
 mod local;
+mod meeting;
 mod livefmt;
 mod opus;
 mod overlay;

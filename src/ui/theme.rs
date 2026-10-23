@@ -94,6 +94,7 @@ pub mod icon {
     pub const SHIELD: char = '\u{E83D}';
     pub const LINK: char = '\u{E71B}';
     pub const BOLT: char = '\u{E945}';
+    pub const PEOPLE: char = '\u{E716}';
 }
 
 fn load(path: &str) -> Option<Vec<u8>> {
