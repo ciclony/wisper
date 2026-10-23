@@ -1,0 +1,52 @@
+# Compila o whisper-server com Vulkan (placas AMD e Intel; a ggml-org não publica esse
+# binário para Windows) e guarda o zip num release deste repositório. O tools/package.ps1
+# embute esse zip no Wisper. Rodar à mão quando mudar a versão do whisper.cpp (WHISPER_TAG
+# aqui e WHISPER_RELEASE em src/local.rs).
+name: whisper-vulkan
+
+on:
+  workflow_dispatch:
+
+env:
+  WHISPER_TAG: b5454
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ env.WHISPER_TAG }}
+      - name: Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -sSL -o "$env:RUNNER_TEMP\vulkan.exe" https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe
+          & "$env:RUNNER_TEMP\vulkan.exe" --accept-licenses --default-answer --confirm-command install | Out-Null
+          $sdk = (Get-ChildItem C:\VulkanSDK -Directory | Select-Object -First 1).FullName
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+      - name: Compilar
+        shell: pwsh
+        run: |
+          cmake -B build -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=ON -DWHISPER_SDL2=OFF -DWHISPER_BUILD_TESTS=OFF
+          cmake --build build --config Release -j 4 --target whisper-server
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item build\bin\Release\whisper-server.exe, build\bin\Release\*.dll out
+          Copy-Item LICENSE out
+          Compress-Archive out\* whisper-vulkan-x64.zip
+          Get-ChildItem out | Format-Table Name, Length
+      - name: Publicar no release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "whisper-vulkan-$env:WHISPER_TAG"
+          gh release view $tag -R $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag -R $env:GITHUB_REPOSITORY --title "whisper.cpp $env:WHISPER_TAG (Vulkan)" --notes "Motor embutido no Wisper para placas AMD e Intel. Gerado por .github/workflows/whisper-vulkan.yml."
+          }
+          gh release upload $tag whisper-vulkan-x64.zip -R $env:GITHUB_REPOSITORY --clobber
