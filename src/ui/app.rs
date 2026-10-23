@@ -1183,7 +1183,7 @@ impl WisperApp {
             if preload != s.preload_local {
                 self.edit(&ctx, |x| x.preload_local = preload);
             }
-            if lm.hardware.nvidia {
+            if lm.hardware.gpu_name.is_some() {
                 let mut cpu = s.whisper_force_cpu;
                 setting_row(ui, "Rodar o Whisper no processador", "Use se a placa de vídeo estiver ocupada (ex.: jogos). Bem mais lento.", |ui| {
                     toggle(ui, &mut cpu);
@@ -1209,7 +1209,7 @@ impl WisperApp {
         };
         let engine = if whisper { lm.hardware.whisper_engine(s.whisper_force_cpu) } else { crate::local::Engine::LlamaVulkan };
         let dl = lm.download_of(&format!("model:{}", m.id));
-        let engine_dl = lm.download_of(&format!("engine:{}", if whisper { if engine == crate::local::Engine::WhisperCuda { "whisper-cuda" } else { "whisper-cpu" } } else { "llama-vulkan" }));
+        let engine_dl = lm.download_of(&engine.download_id());
         let pending = self.pending_use.iter().any(|(w, id)| *w == whisper && *id == m.id);
 
         Frame::new()

@@ -22,11 +22,15 @@ use serde_json::json;
 // ---------------------------------------------------------------- catálogo
 
 const WHISPER_RELEASE: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454";
+/// whisper-server com Vulkan (AMD/Intel), compilado por .github/workflows/whisper-vulkan.yml
+/// e embutido pelo tools/package.ps1; vazio em compilações sem ele.
+const WHISPER_VULKAN_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-vulkan.zip"));
 const LLAMA_RELEASE: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b11711";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Engine {
     WhisperCuda,
+    WhisperVulkan,
     WhisperCpu,
     LlamaVulkan,
 }
@@ -35,6 +39,8 @@ impl Engine {
     fn dir_name(self) -> &'static str {
         match self {
             Engine::WhisperCuda => "whisper-cuda",
+            // A versão no nome faz um Wisper atualizado extrair o motor novo.
+            Engine::WhisperVulkan => "whisper-vulkan-b5454",
             Engine::WhisperCpu => "whisper-cpu",
             Engine::LlamaVulkan => "llama-vulkan",
         }
@@ -43,23 +49,25 @@ impl Engine {
         match self {
             Engine::WhisperCuda => format!("{WHISPER_RELEASE}/whisper-bin-win-cuda-12.4.0-x64.zip"),
             Engine::WhisperCpu => format!("{WHISPER_RELEASE}/whisper-bin-x64.zip"),
+            Engine::WhisperVulkan => String::new(), // embutido no app
             Engine::LlamaVulkan => format!("{LLAMA_RELEASE}/llama-b11711-bin-win-vulkan-x64.zip"),
         }
     }
     fn exe(self) -> &'static str {
         match self {
-            Engine::WhisperCuda | Engine::WhisperCpu => "whisper-server.exe",
+            Engine::WhisperCuda | Engine::WhisperVulkan | Engine::WhisperCpu => "whisper-server.exe",
             Engine::LlamaVulkan => "llama-server.exe",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Engine::WhisperCuda => "motor whisper.cpp (CUDA, ~650 MB)",
+            Engine::WhisperVulkan => "motor whisper.cpp (Vulkan, incluído no app)",
             Engine::WhisperCpu => "motor whisper.cpp (CPU, ~9 MB)",
             Engine::LlamaVulkan => "motor llama.cpp (Vulkan, ~30 MB)",
         }
     }
-    fn download_id(self) -> String {
+    pub fn download_id(self) -> String {
         format!("engine:{}", self.dir_name())
     }
 }
@@ -157,18 +165,29 @@ pub fn llm_model(id: &str) -> &'static ModelInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Hardware {
+    /// Placa NVIDIA com driver CUDA.
     pub nvidia: bool,
+    /// Placa de vídeo principal (a com mais memória dedicada), de qualquer fabricante.
     pub gpu_name: Option<String>,
     pub vram_gb: u64,
 }
 
 impl Hardware {
     pub fn whisper_engine(&self, force_cpu: bool) -> Engine {
-        if self.nvidia && !force_cpu { Engine::WhisperCuda } else { Engine::WhisperCpu }
+        if force_cpu {
+            Engine::WhisperCpu
+        } else if self.nvidia {
+            Engine::WhisperCuda
+        } else if self.gpu_name.is_some() && !WHISPER_VULKAN_ZIP.is_empty() {
+            Engine::WhisperVulkan
+        } else {
+            Engine::WhisperCpu
+        }
     }
 
     pub fn recommended_whisper(&self) -> &'static str {
-        if self.nvidia { "turbo" } else { "small" }
+        // Placas integradas (pouca memória dedicada) ficam com o modelo menor.
+        if self.whisper_engine(false) != Engine::WhisperCpu && (self.nvidia || self.vram_gb >= 4) { "turbo" } else { "small" }
     }
 
     pub fn recommended_llm(&self) -> &'static str {
@@ -180,32 +199,49 @@ impl Hardware {
     }
 
     pub fn summary(&self) -> String {
-        match (&self.gpu_name, self.nvidia) {
-            (Some(name), true) => format!("{name} ({} GB) — a IA local roda na placa de vídeo (CUDA/Vulkan).", self.vram_gb),
-            _ => "Nenhuma placa NVIDIA detectada — o Whisper roda no processador (mais lento) e o llama.cpp tenta usar Vulkan.".into(),
-        }
+        let Some(name) = &self.gpu_name else {
+            return "Nenhuma placa de vídeo detectada — a IA local roda no processador (mais lenta).".into();
+        };
+        let api = match self.whisper_engine(false) {
+            Engine::WhisperCuda => "CUDA/Vulkan",
+            Engine::WhisperVulkan => "Vulkan",
+            _ => return format!("{name} — o Whisper roda no processador e o llama.cpp usa a placa (Vulkan)."),
+        };
+        format!("{name} ({} GB) — a IA local roda na placa de vídeo ({api}).", self.vram_gb)
     }
 }
 
+/// Placas de vídeo pelo DXGI (NVIDIA, AMD e Intel); fica com a de mais memória dedicada.
 fn detect_hardware() -> Hardware {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let nvidia = Path::new(&windir).join("System32").join("nvcuda.dll").exists();
-    let mut hw = Hardware { nvidia, ..Default::default() };
-    if nvidia {
-        let out = Command::new("nvidia-smi")
-            .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(out) = out {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = text.lines().next() {
-                let mut parts = line.split(',');
-                hw.gpu_name = parts.next().map(|s| s.trim().to_string());
-                hw.vram_gb = parts.next().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| (mb + 512) / 1024).unwrap_or(0);
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    let mut best: Option<(String, u32, usize)> = None;
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(d) = adapter.GetDesc1() else { continue };
+                // Pula o "Microsoft Basic Render Driver" (renderização por software).
+                if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || d.VendorId == 0x1414 {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| d.DedicatedVideoMemory > b.2) {
+                    let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    best = Some((String::from_utf16_lossy(&d.Description[..len]).trim().to_string(), d.VendorId, d.DedicatedVideoMemory));
+                }
             }
         }
     }
-    hw
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let cuda = Path::new(&windir).join("System32").join("nvcuda.dll").exists();
+    match best {
+        Some((name, vendor, mem)) => Hardware {
+            nvidia: vendor == 0x10DE && cuda,
+            gpu_name: Some(name),
+            vram_gb: ((mem as u64) + (512 << 20)) >> 30,
+        },
+        None => Hardware::default(),
+    }
 }
 
 // ---------------------------------------------------------------- downloads
@@ -308,7 +344,24 @@ impl LocalManager {
     }
 
     pub fn engine_installed(&self, e: Engine) -> bool {
-        self.find_exe(e).is_some()
+        self.find_exe(e).is_some() || (e == Engine::WhisperVulkan && !WHISPER_VULKAN_ZIP.is_empty())
+    }
+
+    /// Extrai o motor Vulkan embutido no app (na primeira vez que for usado).
+    fn unpack_vulkan(&self) -> anyhow::Result<()> {
+        if self.find_exe(Engine::WhisperVulkan).is_some() {
+            return Ok(());
+        }
+        if WHISPER_VULKAN_ZIP.is_empty() {
+            bail!("esta compilação do Wisper não inclui o motor Vulkan");
+        }
+        let tmp = self.root.join("whisper-vulkan.zip.part");
+        std::fs::write(&tmp, WHISPER_VULKAN_ZIP).context("sem permissão para gravar o motor")?;
+        let dir = self.engine_dir(Engine::WhisperVulkan);
+        let _ = std::fs::remove_dir_all(&dir);
+        let result = extract_zip(&tmp, &dir).context("falha ao extrair o motor Vulkan");
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
 
     fn find_exe(&self, e: Engine) -> Option<PathBuf> {
@@ -533,13 +586,20 @@ impl LocalManager {
         if !path.exists() {
             bail!("Baixe o modelo {} em \"Contas e IA → IA local\".", model.label);
         }
-        // Qualquer motor serve para CPU: o build CUDA também roda no processador com --no-gpu.
-        let (engine, no_gpu) = match (force_cpu, self.engine_installed(Engine::WhisperCuda), self.engine_installed(Engine::WhisperCpu)) {
-            (false, true, _) if self.hardware.nvidia => (Engine::WhisperCuda, false),
-            (_, _, true) => (Engine::WhisperCpu, false),
-            (_, true, false) => (Engine::WhisperCuda, true),
-            _ => bail!("Baixe o motor do Whisper em \"Contas e IA → IA local\"."),
+        // Qualquer motor serve para CPU: os builds de GPU também rodam no processador com --no-gpu.
+        let gpu = self.hardware.whisper_engine(force_cpu);
+        let (engine, mut no_gpu) = if gpu != Engine::WhisperCpu && self.engine_installed(gpu) {
+            (gpu, false)
+        } else if self.engine_installed(Engine::WhisperCpu) {
+            (Engine::WhisperCpu, false)
+        } else if let Some(e) = [Engine::WhisperCuda, Engine::WhisperVulkan].into_iter().find(|e| self.engine_installed(*e)) {
+            (e, true)
+        } else {
+            bail!("Baixe o motor do Whisper em \"Contas e IA → IA local\".");
         };
+        if engine == Engine::WhisperVulkan {
+            self.unpack_vulkan()?;
+        }
         let mut slot = self.whisper.lock();
         if let Some(srv) = slot.as_mut() {
             if srv.alive() && srv.model == path && srv.engine == engine && srv.no_gpu == no_gpu {
@@ -549,7 +609,7 @@ impl LocalManager {
         *slot = None;
         *self.whisper_state.lock() = ServerState::Loading;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
-        let mut args: Vec<String> = vec![
+        let args: Vec<String> = vec![
             "-m".into(),
             path.to_string_lossy().to_string(),
             "-l".into(),
@@ -559,22 +619,33 @@ impl LocalManager {
             "--inference-path".into(),
             "/v1/audio/transcriptions".into(),
         ];
-        if no_gpu {
-            args.push("--no-gpu".into());
-        }
-        let result = (|| {
+        let start = |no_gpu: bool| {
+            let mut args = args.clone();
+            if no_gpu {
+                args.push("--no-gpu".into());
+            }
             let (child, port) = self.spawn_server(engine, &args, "whisper-server.log")?;
             let mut srv = Server { child, port, model: path.clone(), engine, no_gpu };
             wait_whisper_ready(&mut srv)?;
+            Ok::<_, anyhow::Error>(srv)
+        };
+        let mut result = start(no_gpu);
+        if let (Engine::WhisperVulkan, false, Err(e)) = (engine, no_gpu, &result) {
+            // Driver sem Vulkan ou placa incompatível: o mesmo motor roda no processador.
+            log::warn!("whisper na GPU (Vulkan) falhou, usando o processador: {e:#}");
+            no_gpu = true;
+            result = start(true);
+        }
+        let result = result.map(|srv| {
             let url = srv.url();
             *slot = Some(srv);
-            Ok::<_, anyhow::Error>(url)
-        })();
+            url
+        });
         *self.whisper_state.lock() = match &result {
-            Ok(_) => ServerState::Ready(if engine == Engine::WhisperCuda && !no_gpu {
-                "carregado na GPU (CUDA)".into()
-            } else {
-                "carregado no processador".into()
+            Ok(_) => ServerState::Ready(match engine {
+                Engine::WhisperCuda if !no_gpu => "carregado na GPU (CUDA)".into(),
+                Engine::WhisperVulkan if !no_gpu => "carregado na GPU (Vulkan)".into(),
+                _ => "carregado no processador".into(),
             }),
             Err(e) => ServerState::Failed(format!("{e:#}")),
         };
@@ -625,7 +696,7 @@ impl LocalManager {
             Ok::<_, anyhow::Error>(url)
         })();
         *self.llama_state.lock() = match &result {
-            Ok(_) => ServerState::Ready(if self.hardware.nvidia || self.hardware.gpu_name.is_some() {
+            Ok(_) => ServerState::Ready(if self.hardware.gpu_name.is_some() {
                 "carregado na GPU (Vulkan)".into()
             } else {
                 "carregado".into()
@@ -743,4 +814,38 @@ fn wait_llama_ready(srv: &mut Server) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(400));
     }
     bail!("o modelo local demorou demais para carregar")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_whisper_engine_by_gpu() {
+        let none = Hardware::default();
+        assert_eq!(none.whisper_engine(false), Engine::WhisperCpu);
+        assert_eq!(none.recommended_whisper(), "small");
+        let nvidia = Hardware { nvidia: true, gpu_name: Some("RTX".into()), vram_gb: 16 };
+        assert_eq!(nvidia.whisper_engine(false), Engine::WhisperCuda);
+        assert_eq!(nvidia.whisper_engine(true), Engine::WhisperCpu);
+        let amd = Hardware { nvidia: false, gpu_name: Some("Radeon".into()), vram_gb: 16 };
+        let vulkan = if WHISPER_VULKAN_ZIP.is_empty() { Engine::WhisperCpu } else { Engine::WhisperVulkan };
+        assert_eq!(amd.whisper_engine(false), vulkan);
+        // Detecção real (sem placa no CI, só não pode falhar).
+        println!("{}", detect_hardware().summary());
+    }
+
+    #[test]
+    fn bundled_vulkan_engine_extracts() {
+        if WHISPER_VULKAN_ZIP.is_empty() {
+            return; // compilação sem o motor (ex.: `cargo test` no CI)
+        }
+        let dir = std::env::temp_dir().join(format!("wisper-vk-{}", std::process::id()));
+        let zip = dir.with_extension("zip");
+        std::fs::write(&zip, WHISPER_VULKAN_ZIP).unwrap();
+        extract_zip(&zip, &dir).unwrap();
+        assert!(dir.join("whisper-server.exe").exists() && dir.join("ggml-vulkan.dll").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&zip);
+    }
 }

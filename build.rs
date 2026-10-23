@@ -33,6 +33,15 @@ fn main() {
     println!("cargo:rustc-env=WISPER_COMMIT={commit}");
     embed_icon();
 
+    // Motor Whisper Vulkan (AMD/Intel), baixado pelo tools/package.ps1. Sem ele, fica vazio
+    // e o Whisper local usa o processador nessas placas.
+    let vulkan = Path::new("target/engines/whisper-vulkan-x64.zip");
+    println!("cargo:rerun-if-changed={}", vulkan.display());
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("whisper-vulkan.zip");
+    if std::fs::copy(vulkan, &out).is_err() {
+        std::fs::write(&out, []).unwrap();
+    }
+
     let mut files = Vec::new();
     for (mk, var) in [
         ("celt_sources.mk", "CELT_SOURCES"),

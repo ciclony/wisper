@@ -252,7 +252,7 @@ pub struct Settings {
     /// IA local: modelos escolhidos (ids do catálogo em local.rs; vazio = recomendado).
     pub local_whisper_model: String,
     pub local_llm_model: String,
-    /// Forçar o Whisper local no processador, mesmo com GPU NVIDIA.
+    /// Forçar o Whisper local no processador, mesmo com placa de vídeo.
     pub whisper_force_cpu: bool,
     /// Carregar os modelos locais ao abrir o app (primeiro ditado sem espera).
     pub preload_local: bool,

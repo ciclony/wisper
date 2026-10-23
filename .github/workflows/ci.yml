@@ -18,6 +18,8 @@ jobs:
         run: cargo test --locked
       - name: Instalador
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./tools/package.ps1
       - uses: actions/upload-artifact@v4
         with:

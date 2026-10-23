@@ -4,6 +4,13 @@ $ErrorActionPreference = 'Stop'
 $app = Split-Path $PSScriptRoot -Parent
 Push-Location $app
 try {
+    # Motor Whisper Vulkan (AMD/Intel), embutido no exe pelo build.rs.
+    # Gerado por .github/workflows/whisper-vulkan.yml; a tag acompanha WHISPER_RELEASE em src\local.rs.
+    $vk = 'target\engines\whisper-vulkan-x64.zip'
+    if (-not (Test-Path $vk)) {
+        gh release download whisper-vulkan-b5454 -R ciclony/wisper -p whisper-vulkan-x64.zip -D target\engines
+        if ($LASTEXITCODE -ne 0) { throw "falha ao baixar o motor Vulkan (gh release download)" }
+    }
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "falha na compilação" }
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value

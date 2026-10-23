@@ -42,7 +42,7 @@ Em **Contas e IA → IA local** o Wisper baixa e roda tudo no seu computador:
 
 | Etapa | Motor | Modelos (Hugging Face) |
 |---|---|---|
-| Voz → texto | [whisper.cpp](https://github.com/ggml-org/whisper.cpp): build CUDA com GPU NVIDIA, CPU nos demais | Whisper Base, Small, **Large v3 Turbo**, Large v3 |
+| Voz → texto | [whisper.cpp](https://github.com/ggml-org/whisper.cpp): build CUDA em placas NVIDIA; build Vulkan (embutido no app, compilado por `.github/workflows/whisper-vulkan.yml`) em AMD e Intel; CPU sem placa de vídeo. Na RTX 5070 Ti o Vulkan transcreveu 9 s de áudio em 0,21 s (17 s no processador) | Whisper Base, Small, **Large v3 Turbo**, Large v3 |
 | Texto → texto final | [llama.cpp](https://github.com/ggml-org/llama.cpp): build Vulkan (NVIDIA/AMD/Intel, cai para CPU sem GPU) | Gemma 4 E2B, E4B, **12B** |
 
 - O app detecta a placa de vídeo e indica os modelos recomendados. **"Configurar tudo automaticamente"** baixa e ativa tudo com um clique.
