@@ -461,13 +461,7 @@ impl WisperApp {
         };
         page_header(ui, greeting, "Fale em qualquer app — o Wisper transcreve, formata e insere o texto onde está o cursor.");
 
-        let needs_asr = match s.asr_provider {
-            AsrProvider::Custom => false,
-            other => !s.has_secret(other.key_id()),
-        };
-        let needs_llm = !matches!(s.llm_provider, LlmProvider::None | LlmProvider::Ollama | LlmProvider::Custom)
-            && !s.has_secret(s.llm_provider.key_id());
-        if needs_asr || needs_llm {
+        if s.needs_ai_setup() {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(icon_text(icon::KEY, 22.0, p.warning));
@@ -1951,5 +1945,8 @@ mod screenshots {
         h.render().expect("render").save(dir.join("sobre.png")).unwrap();
         let mut h = harness(settings, Page::Dictionary, 740.0);
         h.render().expect("render").save(dir.join("dicionario.png")).unwrap();
+        // Início com as configurações do usuário (sem salvá-las).
+        let mut h = harness(Settings::load(), Page::Home, 740.0);
+        h.render().expect("render").save(dir.join("inicio.png")).unwrap();
     }
 }

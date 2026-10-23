@@ -435,6 +435,20 @@ impl Settings {
         crate::local::llm_model(id)
     }
 
+    /// Falta chave ou login para os provedores escolhidos (os locais não precisam).
+    pub fn needs_ai_setup(&self) -> bool {
+        let asr = match self.asr_provider {
+            AsrProvider::Local | AsrProvider::Custom => false,
+            other => !self.has_secret(other.key_id()),
+        };
+        let llm = match self.llm_provider {
+            LlmProvider::None | LlmProvider::Local | LlmProvider::Ollama | LlmProvider::Custom => false,
+            LlmProvider::ChatGpt => crate::chatgpt::credentials(self).is_none(),
+            other => !self.has_secret(other.key_id()),
+        };
+        asr || llm
+    }
+
     pub fn secret(&self, id: &str) -> Option<String> {
         let enc = self.secrets.get(id)?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(enc).ok()?;
@@ -479,5 +493,22 @@ impl Settings {
             })
             .map(|r| r.style)
             .unwrap_or(self.default_style)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_providers_need_no_key() {
+        let mut s = Settings { secrets: Default::default(), ..Settings::default() };
+        s.asr_provider = AsrProvider::Local;
+        s.llm_provider = LlmProvider::Local;
+        assert!(!s.needs_ai_setup());
+        s.llm_provider = LlmProvider::Gemini;
+        assert!(s.needs_ai_setup());
+        s.llm_provider = LlmProvider::ChatGpt;
+        assert!(s.needs_ai_setup());
     }
 }
