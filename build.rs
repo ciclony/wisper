@@ -10,7 +10,7 @@ use std::path::Path;
 mod gfx;
 
 fn sources(dir: &Path, mk: &str, var: &str) -> Vec<String> {
-    let text = std::fs::read_to_string(dir.join(mk)).expect("lista de fontes da libopus").replace("\\\n", " ");
+    let text = std::fs::read_to_string(dir.join(mk)).expect("lista de fontes da libopus").replace("\r\n", "\n").replace("\\\n", " ");
     let prefix = format!("{var} =");
     let line = text.lines().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("{var} não encontrado em {mk}"));
     line[prefix.len()..].split_whitespace().map(str::to_string).collect()
