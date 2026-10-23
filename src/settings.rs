@@ -236,6 +236,12 @@ pub struct Settings {
     pub autostart: bool,
 
     pub dictionary: Vec<String>,
+    /// Termos aprendidos com as correções do usuário, aguardando aprovação.
+    pub dictionary_suggestions: Vec<String>,
+    /// Sugestões recusadas (não voltam a aparecer).
+    pub dictionary_ignored: Vec<String>,
+    /// Reler o campo depois do ditado para sugerir palavras corrigidas.
+    pub learn_corrections: bool,
     pub snippets: Vec<Snippet>,
     pub style_rules: Vec<StyleRule>,
     pub default_style: Style,
@@ -303,6 +309,9 @@ impl Default for Settings {
             keep_last_audio: true,
             autostart: false,
             dictionary: Vec::new(),
+            dictionary_suggestions: Vec::new(),
+            dictionary_ignored: Vec::new(),
+            learn_corrections: true,
             snippets: vec![Snippet {
                 trigger: "meu email".into(),
                 expansion: "seu.nome@exemplo.com".into(),

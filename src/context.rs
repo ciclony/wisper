@@ -163,6 +163,37 @@ unsafe fn focused_text() -> Option<FocusedText> {
     }
 }
 
+const MAX_DOCUMENT: i32 = 100_000;
+
+/// Texto inteiro do campo em foco (None em campos de senha, sem texto acessível ou lentos).
+pub fn document(timeout: Duration) -> Option<String> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(unsafe { focused_document() });
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+unsafe fn focused_document() -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = (|| -> Option<String> {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let el = uia.GetFocusedElement().ok()?;
+            if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+                return None;
+            }
+            if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                return tp.DocumentRange().ok()?.GetText(MAX_DOCUMENT).ok().map(|t| t.to_string());
+            }
+            let vp = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            vp.CurrentValue().ok().map(|v| v.to_string())
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
 #[allow(dead_code)]
 pub fn hwnd_of(ctx: &AppContext) -> HWND {
     HWND(ctx.hwnd as *mut _)

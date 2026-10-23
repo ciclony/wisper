@@ -330,7 +330,12 @@ fn stop_and_process(
                         fg.title
                     );
                     match ins {
-                        Ok(()) => shared2.overlay.set(Phase::Success),
+                        Ok(()) => {
+                            shared2.overlay.set(Phase::Success);
+                            if mode == Mode::Dictate && settings.learn_corrections && !ctx.is_password {
+                                crate::learn::watch(shared2.clone(), text.clone());
+                            }
+                        }
                         Err(e) => {
                             log::error!("inserção: {e:#}");
                             shared2.overlay.set(Phase::Error);

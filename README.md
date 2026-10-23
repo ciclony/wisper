@@ -29,6 +29,7 @@ Feito 100% em **Rust**, sem Electron:
 - **Contexto da tela** via UI Automation: app, título da janela, texto antes/depois do cursor e seleção. Campos de senha são ignorados e o recurso pode ser desligado.
 - **Estilos por app**: Slack casual, Outlook formal, VS Code técnico… As regras são editáveis.
 - **Dicionário pessoal** (nomes e jargões) e **atalhos de texto** (frase-gatilho → texto completo).
+- **Aprende com as suas correções**: depois de um ditado, relê o campo por até 1 minuto (UI Automation, sem simular teclas). Se você trocar uma palavra por outra parecida ("cubernetes" → "Kubernetes", "livia" → "Lívia"), ela aparece como sugestão no Dicionário. Reescritas, pontuação e texto novo são ignorados; o texto lido não é salvo nem enviado (desligável em **Configurações → Privacidade**).
 - **Inserção** por colagem, preservando a área de transferência original (todos os formatos) e fora do histórico Win+V, ou por digitação Unicode.
 - **Histórico local** (SQLite) com busca, transcrição original e estatísticas: palavras, ppm e tempo economizado. Também dá para **reprocessar a última gravação**.
 - **Barra flutuante** que nunca rouba o foco. Mostra a onda da voz, o modo mãos-livres (cadeado), o modo comando, o processamento e o resultado.
@@ -149,6 +150,8 @@ As chaves e os tokens são cifrados com **DPAPI** (vinculados ao seu usuário do
 
 Sem assinatura digital, o Windows SmartScreen avisa "app não reconhecido" na primeira execução de quem baixar o instalador (**Mais informações → Executar assim mesmo**). Atualização automática ainda não existe: precisa de um endereço público para publicar as versões.
 
+A cada push no `main`, o GitHub Actions (`.github/workflows/ci.yml`) roda os testes e gera o instalador, que fica disponível por 30 dias na aba **Actions** (artefato `Wisper-Setup`). A versão e o commit aparecem na página **Sobre** do app.
+
 ## Como compilar e usar
 
 Requisitos: Rust estável (MSVC) e Windows 10/11.
@@ -182,6 +185,7 @@ insert.rs      snapshot do clipboard (todos os formatos HGLOBAL) → Ctrl+V via 
 overlay.rs     barra flutuante: janela em camadas, WS_EX_NOACTIVATE, renderizada por SDF (gfx.rs)
 history.rs     SQLite (rusqlite, bundled)
 settings.rs    configurações JSON + segredos DPAPI (keys.rs)
+learn.rs       aprende com as correções: relê o campo após o ditado e compara palavra a palavra
 install.rs     instalador por usuário (Wisper-Setup.exe), atualização e desinstalação
 ui/            janela principal (egui): tema, componentes e páginas
 selftest.rs    autotestes de desenvolvimento

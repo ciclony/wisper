@@ -21,6 +21,16 @@ fn main() {
     println!("cargo:rerun-if-changed=third_party/opus");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/gfx.rs");
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/refs/heads");
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "dev".into());
+    println!("cargo:rustc-env=WISPER_COMMIT={commit}");
     embed_icon();
 
     let mut files = Vec::new();

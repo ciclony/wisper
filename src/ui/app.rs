@@ -28,10 +28,11 @@ pub enum Page {
     Styles,
     Ai,
     Settings,
+    About,
 }
 
 impl Page {
-    const ALL: [(Page, char, &'static str); 7] = [
+    const ALL: [(Page, char, &'static str); 8] = [
         (Page::Home, icon::HOME, "Início"),
         (Page::History, icon::HISTORY, "Histórico"),
         (Page::Dictionary, icon::BOOK, "Dicionário"),
@@ -39,6 +40,7 @@ impl Page {
         (Page::Styles, icon::STYLE, "Estilos"),
         (Page::Ai, icon::AI, "Contas e IA"),
         (Page::Settings, icon::SETTINGS, "Configurações"),
+        (Page::About, icon::INFO, "Sobre"),
     ];
 }
 
@@ -314,6 +316,7 @@ impl eframe::App for WisperApp {
                         Page::Styles => self.page_styles(ui),
                         Page::Ai => self.page_ai(ui),
                         Page::Settings => self.page_settings(ui),
+                        Page::About => self.page_about(ui),
                     }
                     ui.add_space(24.0);
                 });
@@ -716,6 +719,37 @@ impl WisperApp {
             muted(ui, "Dica: separe várias palavras com vírgula.");
         });
         ui.add_space(12.0);
+        let suggestions = self.settings().dictionary_suggestions;
+        if !suggestions.is_empty() {
+            let mut action = None;
+            card(ui, |ui| {
+                section_title(ui, icon::BOLT, "Sugestões das suas correções");
+                muted(ui, "Palavras que você corrigiu depois de um ditado. Adicione para o Wisper acertar da próxima vez.");
+                ui.add_space(6.0);
+                for (i, w) in suggestions.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(semibold(w, 14.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, None, "Ignorar").clicked() {
+                                action = Some((i, false));
+                            }
+                            if primary_button(ui, "Adicionar").clicked() {
+                                action = Some((i, true));
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some((i, add)) = action {
+                self.edit(&ctx, |s| {
+                    if i < s.dictionary_suggestions.len() {
+                        let w = s.dictionary_suggestions.remove(i);
+                        if add { s.dictionary.push(w) } else { s.dictionary_ignored.push(w) }
+                    }
+                });
+            }
+            ui.add_space(12.0);
+        }
         let words = self.settings().dictionary;
         if words.is_empty() {
             muted(ui, "Seu dicionário está vazio.");
@@ -1686,6 +1720,18 @@ impl WisperApp {
             if keep != s.keep_last_audio {
                 self.edit(&ctx, |x| x.keep_last_audio = keep);
             }
+            let mut learn = s.learn_corrections;
+            setting_row(
+                ui,
+                "Aprender com suas correções",
+                "Depois de um ditado, relê o campo por até 1 minuto. Palavras que você corrigir aparecem como sugestão no Dicionário. O texto lido não é salvo nem enviado.",
+                |ui| {
+                    toggle(ui, &mut learn);
+                },
+            );
+            if learn != s.learn_corrections {
+                self.edit(&ctx, |x| x.learn_corrections = learn);
+            }
             setting_row(ui, "Pasta de dados", "Configurações, histórico e logs.", |ui| {
                 if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
                     let _ = std::process::Command::new("explorer").arg(crate::settings::data_dir()).spawn();
@@ -1706,6 +1752,48 @@ impl WisperApp {
             setting_row(ui, "Versão", "", |ui| {
                 ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(p.text_muted));
             });
+        });
+    }
+
+    // ---------------------------------------------------------------------- Sobre
+
+    fn page_about(&mut self, ui: &mut egui::Ui) {
+        let p = palette(ui.ctx());
+        let s = self.settings();
+        let data = crate::settings::data_dir();
+        let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
+        let version = format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("WISPER_COMMIT"));
+        page_header(ui, "Sobre", "Ditado por voz com IA para Windows.");
+        card(ui, |ui| {
+            ui.label(semibold("Wisper", 22.0));
+            setting_row(ui, "Versão", "", |ui| {
+                ui.label(RichText::new(&version).color(p.text_muted));
+            });
+            setting_row(ui, "Instalado em", &exe, |_| {});
+            setting_row(ui, "Registro de eventos", "Útil para entender um erro.", |ui| {
+                if ghost_button(ui, Some(icon::LINK), "Abrir log").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(data.join("wisper.log")).spawn();
+                }
+            });
+            setting_row(ui, "Pasta de dados", &data.display().to_string(), |ui| {
+                if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(&data).spawn();
+                }
+            });
+            setting_row(ui, "Informações para suporte", "Versão e provedores em uso, sem chaves nem textos.", |ui| {
+                if ghost_button(ui, Some(icon::COPY), "Copiar").clicked() {
+                    ui.ctx().copy_text(format!(
+                        "Wisper {version}\nVoz: {}\nFormatação: {}\nExecutável: {exe}",
+                        s.asr_provider.label(),
+                        s.llm_provider.label()
+                    ));
+                }
+            });
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, icon::INFO, "Componentes de terceiros");
+            muted(ui, "Interface com egui (MIT/Apache-2.0). Áudio comprimido com Opus (BSD). IA local com whisper.cpp e llama.cpp (MIT).");
         });
     }
 }
@@ -1879,5 +1967,20 @@ mod screenshots {
         assert!(!saved.stream_audio, "streaming não foi desligado");
         assert!(!saved.compress_audio, "compressão não foi desligada");
         assert!(!saved.skip_format_when_clean, "pular formatação não foi desligado");
+    }
+
+    /// Página "Sobre" e sugestões do Dicionário, em `target/screenshots`.
+    #[test]
+    #[ignore = "gera capturas de tela"]
+    fn about_and_suggestions() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::default();
+        settings.dictionary = vec!["PickForge".into()];
+        settings.dictionary_suggestions = vec!["Kubernetes".into(), "Lívia".into()];
+        let mut h = harness(settings.clone(), Page::About, 740.0);
+        h.render().expect("render").save(dir.join("sobre.png")).unwrap();
+        let mut h = harness(settings, Page::Dictionary, 740.0);
+        h.render().expect("render").save(dir.join("dicionario-sugestoes.png")).unwrap();
     }
 }
