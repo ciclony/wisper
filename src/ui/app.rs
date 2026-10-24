@@ -1864,7 +1864,7 @@ impl WisperApp {
             match hotkey::error() {
                 Some(e) => muted(ui, &format!("Atalhos globais indisponíveis neste sistema ({e}). Eles precisam do portal GlobalShortcuts (KDE Plasma, GNOME 48 ou mais novo, Hyprland).")),
                 None => muted(ui, "No Linux, as teclas são definidas pelo sistema: altere em Configurações do sistema → Teclado → Atalhos (aplicativos)."),
-            }
+            };
             let mut tap = s.tap_to_lock;
             setting_row(ui, "Toque rápido ativa mãos-livres", "Um toque no atalho começa a gravar; outro toque termina.", |ui| {
                 toggle(ui, &mut tap);
