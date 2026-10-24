@@ -23,6 +23,7 @@ finish-args:
   - --talk-name=org.kde.StatusNotifierWatcher
   # Chaveiro do sistema, quando não há o portal de segredos.
   - --talk-name=org.freedesktop.secrets
+# Sem símbolos de depuração e sem as pastas de compilação: o runner do CI tem pouco disco.
 modules:
   # Cabeçalhos do SPIR-V, exigidos pelo backend Vulkan da ggml (só na compilação).
   - name: spirv-headers
@@ -39,6 +40,9 @@ modules:
   # As versões acompanham WHISPER_RELEASE e LLAMA_RELEASE em src/local.rs.
   - name: whisper-server
     buildsystem: simple
+    build-options:
+      no-debuginfo: true
+      strip: true
     build-commands:
       - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/app -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
         -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DWHISPER_SDL2=OFF
@@ -46,6 +50,7 @@ modules:
       - cmake --build build --target whisper-server -j $FLATPAK_BUILDER_N_JOBS
       - install -Dm755 build/bin/whisper-server /app/bin/whisper-server
       - install -Dm644 LICENSE /app/share/licenses/whisper.cpp/LICENSE
+      - rm -rf build
     sources:
       - type: git
         url: https://github.com/ggml-org/whisper.cpp.git
@@ -54,6 +59,9 @@ modules:
 
   - name: llama-server
     buildsystem: simple
+    build-options:
+      no-debuginfo: true
+      strip: true
     build-commands:
       - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/app -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
         -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF
@@ -61,6 +69,7 @@ modules:
       - cmake --build build --target llama-server -j $FLATPAK_BUILDER_N_JOBS
       - install -Dm755 build/bin/llama-server /app/bin/llama-server
       - install -Dm644 LICENSE /app/share/licenses/llama.cpp/LICENSE
+      - rm -rf build
     sources:
       - type: git
         url: https://github.com/ggml-org/llama.cpp.git
@@ -70,6 +79,8 @@ modules:
   - name: wisper
     buildsystem: simple
     build-options:
+      no-debuginfo: true
+      strip: true
       append-path: /usr/lib/sdk/rust-stable/bin
       build-args:
         - --share=network
@@ -78,6 +89,7 @@ modules:
     build-commands:
       - cargo build --release --locked
       - install -Dm755 target/release/wisper /app/bin/wisper
+      - rm -rf target cargo
       - install -Dm644 packaging/flatpak/io.github.ciclony.Wisper.desktop /app/share/applications/io.github.ciclony.Wisper.desktop
       - install -Dm644 packaging/flatpak/io.github.ciclony.Wisper.metainfo.xml /app/share/metainfo/io.github.ciclony.Wisper.metainfo.xml
       - install -Dm644 packaging/flatpak/io.github.ciclony.Wisper.png /app/share/icons/hicolor/256x256/apps/io.github.ciclony.Wisper.png
