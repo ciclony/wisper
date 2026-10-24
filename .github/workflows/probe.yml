@@ -1,0 +1,22 @@
+name: probe
+on:
+  push:
+    branches: [linux]
+    paths: [.github/workflows/probe.yml]
+jobs:
+  sdk:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+    steps:
+      - run: |
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true
+          flatpak list --runtime || true
+          for b in 24.08 25.08; do
+            flatpak install -y --user --noninteractive flathub org.freedesktop.Sdk//$b org.freedesktop.Sdk.Extension.rust-stable//$b >/dev/null 2>&1 || echo "install $b falhou"
+            echo "== SDK $b"
+            flatpak run --command=sh org.freedesktop.Sdk//$b -c 'which glslc glslangValidator cmake pkg-config clang gcc; gcc --version | head -1; ls /usr/include/vulkan/vulkan.h /usr/include/alsa/asoundlib.h /usr/include/openssl/ssl.h; ls /usr/lib/x86_64-linux-gnu/ | grep -E "libgomp|libvulkan|libasound|libssl" | head; ldd --version | head -1' || true
+            ls ~/.local/share/flatpak/runtime/org.freedesktop.Sdk.Extension.rust-stable/x86_64/$b/active/files/bin/ 2>/dev/null | head
+            ~/.local/share/flatpak/runtime/org.freedesktop.Sdk.Extension.rust-stable/x86_64/$b/active/files/bin/rustc --version 2>/dev/null || true
+          done
