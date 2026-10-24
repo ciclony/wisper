@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Dependências
-        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libssl-dev pkg-config mesa-vulkan-drivers fonts-noto-core
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libssl-dev pkg-config mesa-vulkan-drivers fonts-noto-core fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Testes

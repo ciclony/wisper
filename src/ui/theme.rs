@@ -170,7 +170,8 @@ fn font_files() -> [Option<Vec<u8>>; 4] {
         find("sans-serif:weight=regular"),
         find("sans-serif:weight=semibold"),
         Some(include_bytes!("../../assets/fonts/Phosphor.ttf").to_vec()),
-        None,
+        // Setas e símbolos (→, ●) que nem toda fonte de interface tem.
+        find("sans-serif:charset=2192 25cf"),
     ]
 }
 
