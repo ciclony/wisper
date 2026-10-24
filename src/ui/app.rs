@@ -56,6 +56,19 @@ pub enum TrayMsg {
 enum HotkeyTarget {
     Dictate,
     Command,
+    Meeting,
+}
+
+impl HotkeyTarget {
+    const ALL: [HotkeyTarget; 3] = [Self::Dictate, Self::Command, Self::Meeting];
+
+    fn keys(self, s: &Settings) -> &Vec<u32> {
+        match self {
+            Self::Dictate => &s.hotkey_dictate,
+            Self::Command => &s.hotkey_command,
+            Self::Meeting => &s.hotkey_meeting,
+        }
+    }
 }
 
 type TestSlot = Arc<Mutex<Option<Result<String, String>>>>;
@@ -98,9 +111,11 @@ pub struct WisperApp {
     /// Volta a rolagem ao topo na próxima renderização (troca de página).
     scroll_top: bool,
     chat: Arc<Mutex<ChatState>>,
-    meeting: crate::meeting::Session,
     /// Pessoa da reunião com o nome em edição: (índice, texto).
     meeting_rename: Option<(usize, String)>,
+    meeting_query: String,
+    /// Reuniões salvas que contêm `meeting_query`, com o trecho encontrado (calculado só quando a busca muda).
+    meeting_hits: Option<(String, Vec<(std::path::PathBuf, String)>)>,
 }
 
 #[derive(Default)]
@@ -165,8 +180,9 @@ impl WisperApp {
             pending_use: Vec::new(),
             scroll_top: false,
             chat: Arc::default(),
-            meeting: crate::meeting::Session::default(),
             meeting_rename: None,
+            meeting_query: String::new(),
+            meeting_hits: None,
         }
     }
 
@@ -184,8 +200,8 @@ impl WisperApp {
             (before, s.clone())
         };
         let (before, after) = snapshot;
-        if before.hotkey_dictate != after.hotkey_dictate || before.hotkey_command != after.hotkey_command {
-            hotkey::set_hotkeys(after.hotkey_dictate.clone(), after.hotkey_command.clone());
+        if (&before.hotkey_dictate, &before.hotkey_command, &before.hotkey_meeting) != (&after.hotkey_dictate, &after.hotkey_command, &after.hotkey_meeting) {
+            hotkey::set_hotkeys(after.hotkey_dictate.clone(), after.hotkey_command.clone(), after.hotkey_meeting.clone());
         }
         if before.theme != after.theme {
             apply_theme(ctx, after.theme);
@@ -260,10 +276,6 @@ impl eframe::App for WisperApp {
             if let Some(keys) = captured {
                 self.capturing = None;
                 let s = self.settings();
-                let other = match target {
-                    HotkeyTarget::Dictate => &s.hotkey_command,
-                    HotkeyTarget::Command => &s.hotkey_dictate,
-                };
                 let problem = if keys.is_empty() {
                     None // Esc: captura cancelada
                 } else if !hotkey::is_valid_combo(&keys) {
@@ -271,13 +283,14 @@ impl eframe::App for WisperApp {
                         "\"{}\" não pode ser usado sozinho, pois atrapalharia a digitação. Combine com Ctrl, Alt, Shift ou Win, ou use uma tecla F.",
                         keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>().join(" + ")
                     ))
-                } else if hotkey::same_combo(&keys, other) {
-                    Some("Esse atalho já está em uso pelo outro modo.".into())
+                } else if HotkeyTarget::ALL.iter().any(|t| *t != target && hotkey::same_combo(&keys, t.keys(&s))) {
+                    Some("Esse atalho já está em uso por outra função.".into())
                 } else {
                     let label = keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>().join(" + ");
                     self.edit(ctx, |s| match target {
                         HotkeyTarget::Dictate => s.hotkey_dictate = keys,
                         HotkeyTarget::Command => s.hotkey_command = keys,
+                        HotkeyTarget::Meeting => s.hotkey_meeting = keys,
                     });
                     self.shared.status.lock().notice = Some(format!("Atalho alterado para {label}."));
                     None
@@ -294,7 +307,7 @@ impl eframe::App for WisperApp {
         self.refresh_history(false);
         let p = palette(&ctx);
         let phase = self.shared.status.lock().phase;
-        if phase != UiPhase::Idle || self.capturing.is_some() || self.meeting.lock().recording {
+        if phase != UiPhase::Idle || self.capturing.is_some() || self.shared.meeting.lock().recording {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
@@ -697,7 +710,7 @@ impl WisperApp {
             "Grava o seu microfone e o som do computador, transcreve, identifica quem fala e resume. Funciona com Teams, Zoom, Meet ou qualquer outro app.",
         );
         let (recording, busy, started, error) = {
-            let l = self.meeting.lock();
+            let l = self.shared.meeting.lock();
             (l.recording, l.busy.clone(), l.started, l.error.clone())
         };
         card(ui, |ui| {
@@ -708,15 +721,21 @@ impl WisperApp {
                     ui.label(semibold(format!("Gravando · {:02}:{:02}", secs / 60, secs % 60), 15.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if primary_button(ui, "Parar e resumir").clicked() {
-                            meeting::stop(&self.meeting);
+                            meeting::stop(&self.shared.meeting);
                         }
                     });
                 } else if let Some(step) = &busy {
                     ui.spinner();
                     ui.label(RichText::new(step).color(p.text_muted));
-                } else if primary_button(ui, "Iniciar gravação").clicked() {
-                    self.meeting_rename = None;
-                    meeting::start(&self.meeting, self.shared.overlay.clone(), ctx.clone());
+                } else {
+                    if primary_button(ui, "Iniciar gravação").clicked() {
+                        self.meeting_rename = None;
+                        meeting::start(&self.shared.meeting, self.shared.overlay.clone(), ctx.clone());
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("ou").color(p.text_muted));
+                    keycaps(ui, &self.settings().hotkey_meeting.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                    ui.label(RichText::new("de qualquer lugar").color(p.text_muted));
                 }
             });
             ui.add_space(4.0);
@@ -735,6 +754,13 @@ impl WisperApp {
                     self.edit(&ctx, |x| x.meeting_cleanup = cleanup);
                 }
             }
+            let mut detect = s.meeting_detect;
+            setting_row(ui, "Avisar quando uma chamada começar", "Quando Teams, Zoom, Meet, Webex ou Slack começam a usar o microfone, o Wisper lembra do atalho para gravar.", |ui| {
+                toggle(ui, &mut detect);
+            });
+            if detect != s.meeting_detect {
+                self.edit(&ctx, |x| x.meeting_detect = detect);
+            }
             if s.asr_provider == AsrProvider::Local {
                 self.meeting_model_row(ui, &s);
             }
@@ -742,11 +768,11 @@ impl WisperApp {
         if let Some(e) = &error {
             ui.add_space(8.0);
             if banner(ui, BannerKind::Error, e) {
-                self.meeting.lock().error = None;
+                self.shared.meeting.lock().error = None;
             }
         }
         let (lines, people, names): (Vec<_>, Vec<_>, Vec<String>) = {
-            let l = self.meeting.lock();
+            let l = self.shared.meeting.lock();
             let names = l.lines.iter().map(|x| l.name(x).to_string()).collect();
             (l.lines.clone(), l.speakers.clone(), names)
         };
@@ -768,7 +794,7 @@ impl WisperApp {
                                 } else if r.lost_focus() {
                                     let name = text.clone();
                                     self.meeting_rename = None;
-                                    meeting::rename(&self.meeting, i, &name);
+                                    meeting::rename(&self.shared.meeting, i, &name);
                                 }
                                 continue;
                             }
@@ -829,10 +855,25 @@ impl WisperApp {
             files.reverse();
             if files.is_empty() {
                 muted(ui, "Nenhuma reunião gravada ainda.");
+            } else {
+                ui.add(TextEdit::singleline(&mut self.meeting_query).hint_text("Buscar nas reuniões (nome, assunto, palavra…)").desired_width(f32::INFINITY));
+                ui.add_space(4.0);
             }
-            for f in files.iter().take(30) {
+            let query = self.meeting_query.trim().to_string();
+            let found: Vec<(std::path::PathBuf, String)> = if query.is_empty() {
+                files.iter().take(30).map(|f| (f.clone(), String::new())).collect()
+            } else {
+                if self.meeting_hits.as_ref().is_none_or(|(q, _)| *q != query) {
+                    self.meeting_hits = Some((query.clone(), meeting::search(&files, &query)));
+                }
+                self.meeting_hits.as_ref().unwrap().1.clone()
+            };
+            if !query.is_empty() && found.is_empty() {
+                muted(ui, "Nenhuma reunião com esse texto.");
+            }
+            for (f, snippet) in &found {
                 let name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                setting_row(ui, &name, "", |ui| {
+                setting_row(ui, &name, snippet, |ui| {
                     if icon_button(ui, icon::COPY, "Copiar").clicked() {
                         ui.ctx().copy_text(std::fs::read_to_string(f).unwrap_or_default());
                         self.shared.status.lock().notice = Some("Reunião copiada.".into());
@@ -1751,8 +1792,9 @@ impl WisperApp {
             for (target, title, desc) in [
                 (HotkeyTarget::Dictate, "Ditar", "Segure para falar; solte para inserir. Toque rápido = mãos-livres."),
                 (HotkeyTarget::Command, "Modo comando", "Edite o texto selecionado por voz (\"deixe mais formal\", \"traduza para inglês\")."),
+                (HotkeyTarget::Meeting, "Gravar reunião", "Inicia ou para a gravação de uma reunião, sem abrir o Wisper."),
             ] {
-                let keys = if target == HotkeyTarget::Dictate { s.hotkey_dictate.clone() } else { s.hotkey_command.clone() };
+                let keys = target.keys(&s).clone();
                 setting_row(ui, title, desc, |ui| {
                     if self.capturing == Some(target) {
                         if ghost_button(ui, None, "Cancelar").clicked() {
@@ -2109,6 +2151,7 @@ mod screenshots {
                     audio,
                     status: Default::default(),
                     repaint: cc.egui_ctx.clone(),
+                    meeting: Default::default(),
                 };
                 let mut app = WisperApp::new(cc, shared, cmd_tx, tray_rx, None, false);
                 app.page = page;
@@ -2175,7 +2218,7 @@ mod screenshots {
         let mut h = harness(Settings::default(), Page::Meetings, 740.0);
         {
             use crate::meeting::{Line, Speaker, Who};
-            let mut l = h.state_mut().meeting.lock();
+            let mut l = h.state_mut().shared.meeting.lock();
             l.recording = true;
             l.started = Some(chrono::Local::now() - chrono::Duration::seconds(754));
             l.speakers = vec![Speaker::named("Mariana", false), Speaker::named("Você", true), Speaker::named("Pessoa 1", false)];
@@ -2189,7 +2232,11 @@ mod screenshots {
         h.render().expect("render").save(dir.join("reunioes.png")).unwrap();
         // Antes de gravar, com a IA local: opções de revisão e de modelo.
         let local = Settings { asr_provider: AsrProvider::Local, llm_provider: LlmProvider::Local, meeting_whisper_model: "large".into(), ..Settings::default() };
-        let mut h = harness(local, Page::Meetings, 600.0);
+        let mut h = harness(local, Page::Meetings, 1100.0);
         h.render().expect("render").save(dir.join("reunioes-opcoes.png")).unwrap();
+        // Busca nas reuniões salvas (as do usuário, se houver).
+        h.state_mut().meeting_query = "a".into();
+        h.run_steps(2);
+        h.render().expect("render").save(dir.join("reunioes-busca.png")).unwrap();
     }
 }

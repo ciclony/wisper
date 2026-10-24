@@ -138,7 +138,7 @@ pub fn run(args: &[String]) -> i32 {
 
     if args.iter().any(|a| a == "hook") {
         let (tx, rx) = crossbeam_channel::unbounded();
-        crate::hotkey::start(tx, vec![crate::hotkey::vk::CONTROL, crate::hotkey::vk::WIN], vec![]);
+        crate::hotkey::start(tx, vec![crate::hotkey::vk::CONTROL, crate::hotkey::vk::WIN], vec![], vec![]);
         if args.iter().any(|a| a == "capture") {
             std::thread::sleep(Duration::from_millis(300));
             crate::hotkey::begin_capture();
@@ -573,6 +573,7 @@ pub fn engine_e2e() -> i32 {
         overlay,
         status: status.clone(),
         repaint: eframe::egui::Context::default(),
+        meeting: Default::default(),
     };
     let (hk_tx, hk_rx) = crossbeam_channel::unbounded();
     let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded();

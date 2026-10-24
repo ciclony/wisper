@@ -32,6 +32,9 @@ const MAX_CHUNK: usize = frames(30_000);
 const PAUSE: usize = frames(500);
 /// Pausas menores que isto não separam duas falas dentro do trecho.
 const GAP: usize = frames(300);
+/// Quando o corte cai no meio da fala, o trecho seguinte repete o último 1 s do anterior
+/// (a palavra cortada sai inteira num deles; o texto repetido é tirado depois).
+const OVERLAP: usize = frames(1_000);
 /// Quadro do cancelamento de eco: 10 ms.
 const AEC_FRAME: usize = RATE / 100;
 /// Transcrições maiores que isto são processadas em partes (o modelo local usa contexto de 8k tokens).
@@ -121,6 +124,21 @@ pub type Session = Arc<Mutex<Live>>;
 
 pub fn dir() -> PathBuf {
     data_dir().join("meetings")
+}
+
+/// Reuniões salvas que contêm o texto (sem diferenciar maiúsculas), com a linha encontrada.
+pub fn search(files: &[PathBuf], query: &str) -> Vec<(PathBuf, String)> {
+    let q = query.to_lowercase();
+    files
+        .iter()
+        .filter_map(|f| {
+            let text = std::fs::read_to_string(f).ok()?;
+            let line = text.lines().find(|l| l.to_lowercase().contains(&q))?;
+            let line = line.trim().trim_start_matches(['#', '-', ' ']).replace("**", "");
+            let short: String = line.chars().take(140).collect();
+            Some((f.clone(), if short.len() < line.len() { format!("{short}…") } else { short }))
+        })
+        .collect()
 }
 
 /// Configurações para transcrever a reunião: o modelo local das reuniões, se escolhido e baixado.
@@ -290,6 +308,10 @@ fn transcribe_chunk(session: &Session, context: &mut Context, extractor: Option<
         let hint = crate::stream::chunk_hint(&base, history);
         match providers::transcribe(&settings, &AsrInput { wav: &wav, language, prompt: &hint }) {
             Ok(text) => {
+                let text = match history.last() {
+                    Some(prev) if chunk.overlap > 0 && t.from < chunk.overlap => drop_repeat(prev, &text),
+                    _ => text,
+                };
                 let Some(text) = clean_text(&text) else { continue };
                 history.push(text.clone());
                 if history.len() > 3 {
@@ -424,6 +446,23 @@ fn clean_text(text: &str) -> Option<String> {
         return None;
     }
     Some(text)
+}
+
+/// Tira do começo de `text` as palavras que repetem o fim de `prev` (o trecho sobreposto).
+/// A última palavra de `prev` pode estar cortada ("reuni"), então o casamento pode terminar
+/// uma palavra antes do fim.
+fn drop_repeat(prev: &str, text: &str) -> String {
+    let p: Vec<String> = prev.split_whitespace().map(normalize).collect();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let t: Vec<String> = words.iter().map(|w| normalize(w)).collect();
+    for k in (2..=t.len().min(15)).rev() {
+        for end in [p.len(), p.len().saturating_sub(1)] {
+            if end >= k && p[end - k..end] == t[..k] {
+                return words[k..].join(" ");
+            }
+        }
+    }
+    text.to_string()
 }
 
 /// Insere na ordem do horário, descartando o eco que o cancelamento não tirou: o mesmo
@@ -732,6 +771,8 @@ struct Chunk {
     start: usize,
     samples: Vec<f32>,
     speech: Vec<bool>,
+    /// Amostras iniciais que repetem o fim do trecho anterior.
+    overlap: usize,
 }
 
 impl Chunk {
@@ -749,11 +790,13 @@ struct Chunker {
     speech: Vec<bool>,
     /// Amostras recebidas desde o início.
     total: usize,
+    /// Quadros do início do buffer que já foram no trecho anterior.
+    carry: usize,
 }
 
 impl Chunker {
     fn new(vad: bool) -> Self {
-        Self { vad: vad.then(earshot::Detector::default_boxed), buf: Vec::new(), speech: Vec::new(), total: 0 }
+        Self { vad: vad.then(earshot::Detector::default_boxed), buf: Vec::new(), speech: Vec::new(), total: 0, carry: 0 }
     }
 
     fn push(&mut self, samples: &[f32]) -> Vec<Chunk> {
@@ -773,6 +816,7 @@ impl Chunker {
         let mut out = Vec::new();
         loop {
             let n = self.speech.len();
+            // (corte, quadros repetidos no próximo trecho)
             let cut = if n >= MAX_CHUNK {
                 // Sem pausa longa: corta no meio da maior pausa entre 12 e 30 s.
                 let mut best = (0, MAX_CHUNK);
@@ -783,23 +827,37 @@ impl Chunker {
                         best = (run, f + 1 - run / 2);
                     }
                 }
-                Some(best.1)
+                Some((best.1, if best.0 < GAP { OVERLAP } else { 0 }))
             } else if n >= MIN_CHUNK && self.speech[n - PAUSE..].iter().all(|s| !s) {
-                Some(n)
+                Some((n, 0))
             } else {
                 None
             };
-            let Some(cut) = cut else { break };
+            let Some((cut, keep)) = cut else { break };
             let start = self.total - self.buf.len();
-            out.push(Chunk { start, samples: self.buf.drain(..cut * FRAME).collect(), speech: self.speech.drain(..cut).collect() });
+            let chunk = Chunk {
+                start,
+                samples: self.buf[..cut * FRAME].to_vec(),
+                speech: self.speech[..cut].to_vec(),
+                overlap: self.carry * FRAME,
+            };
+            self.buf.drain(..(cut - keep) * FRAME);
+            self.speech.drain(..cut - keep);
+            self.carry = keep;
+            out.push(chunk);
         }
         out
     }
 
     fn flush(&mut self) -> Option<Chunk> {
         let start = self.total - self.buf.len();
-        (!self.buf.is_empty())
-            .then(|| Chunk { start, samples: std::mem::take(&mut self.buf), speech: std::mem::take(&mut self.speech) })
+        let overlap = std::mem::take(&mut self.carry) * FRAME;
+        (!self.buf.is_empty()).then(|| Chunk {
+            start,
+            samples: std::mem::take(&mut self.buf),
+            speech: std::mem::take(&mut self.speech),
+            overlap,
+        })
     }
 }
 
@@ -833,10 +891,21 @@ mod tests {
         assert_eq!(out[0].start, first);
         let cut = out[0].start + out[0].samples.len();
         assert!(cut.abs_diff(first + 20 * RATE) < 4 * FRAME, "{cut}");
+        // O corte caiu numa pausa curta (no meio da fala): o próximo trecho repete 1 s.
         let rest = c.flush().unwrap();
+        assert_eq!(rest.overlap, OVERLAP * FRAME);
+        assert_eq!(rest.start, cut - OVERLAP * FRAME);
         assert_eq!(rest.start + rest.samples.len(), c.total);
         assert!(rest.has_speech());
-        assert!(!Chunk { start: 0, samples: vec![], speech: vec![false; MAX_CHUNK] }.has_speech());
+        assert!(!Chunk { start: 0, samples: vec![], speech: vec![false; MAX_CHUNK], overlap: 0 }.has_speech());
+    }
+
+    #[test]
+    fn drops_words_repeated_from_previous_chunk() {
+        assert_eq!(drop_repeat("Vamos marcar a reunião de pla", "marcar a reunião de planejamento amanhã."), "planejamento amanhã.");
+        assert_eq!(drop_repeat("Então fica para sexta.", "Fica para sexta. E o orçamento?"), "E o orçamento?");
+        assert_eq!(drop_repeat("Certo.", "Certo, vamos lá."), "Certo, vamos lá."); // uma palavra só pode ser coincidência
+        assert_eq!(drop_repeat("texto anterior", "nada a ver"), "nada a ver");
     }
 
     #[test]

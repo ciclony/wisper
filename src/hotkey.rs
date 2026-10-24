@@ -45,6 +45,8 @@ pub enum HotkeyEvent {
     DictateUp,
     CommandDown,
     CommandUp,
+    /// Atalho de reunião: inicia ou para a gravação.
+    Meeting,
     /// Espaço pressionado enquanto o atalho de ditado está seguro → modo mãos-livres.
     Lock,
     /// Esc durante a gravação.
@@ -64,6 +66,7 @@ struct Shared {
 struct Config {
     dictate: Vec<u32>,
     command: Vec<u32>,
+    meeting: Vec<u32>,
     recording: bool,
     capturing: bool,
     enabled: bool,
@@ -90,10 +93,10 @@ thread_local! {
     static LOCAL: RefCell<Local> = RefCell::new(Local::default());
 }
 
-pub fn start(tx: Sender<HotkeyEvent>, dictate: Vec<u32>, command: Vec<u32>) {
+pub fn start(tx: Sender<HotkeyEvent>, dictate: Vec<u32>, command: Vec<u32>, meeting: Vec<u32>) {
     let _ = SHARED.set(Shared {
         tx,
-        cfg: Mutex::new(Config { dictate, command, enabled: true, ..Default::default() }),
+        cfg: Mutex::new(Config { dictate, command, meeting, enabled: true, ..Default::default() }),
     });
     std::thread::Builder::new()
         .name("hotkey-hook".into())
@@ -112,11 +115,12 @@ pub fn start(tx: Sender<HotkeyEvent>, dictate: Vec<u32>, command: Vec<u32>) {
         .expect("thread do hook");
 }
 
-pub fn set_hotkeys(dictate: Vec<u32>, command: Vec<u32>) {
+pub fn set_hotkeys(dictate: Vec<u32>, command: Vec<u32>, meeting: Vec<u32>) {
     if let Some(s) = SHARED.get() {
         let mut c = s.cfg.lock();
         c.dictate = dictate;
         c.command = command;
+        c.meeting = meeting;
     }
 }
 
@@ -282,6 +286,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         if down && !repeat {
             if key == vk::ESCAPE && cfg.recording {
                 let _ = shared.tx.send(HotkeyEvent::Cancel);
+                swallow = true;
+            } else if combo_matches(&cfg.meeting, &l.pressed) {
+                // Ctrl+Win virou Ctrl+Win+M: o motor descarta o ditado que começou.
+                l.active = None;
+                l.win_used |= cfg.meeting.contains(&vk::WIN);
+                let _ = shared.tx.send(HotkeyEvent::Meeting);
                 swallow = true;
             } else if combo_matches(&cfg.command, &l.pressed) {
                 l.active = Some(Active::Command);

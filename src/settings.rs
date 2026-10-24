@@ -218,6 +218,8 @@ pub struct Settings {
 
     pub hotkey_dictate: Vec<u32>,
     pub hotkey_command: Vec<u32>,
+    /// Inicia ou para a gravação de uma reunião.
+    pub hotkey_meeting: Vec<u32>,
     /// Um toque rápido no atalho entra no modo mãos-livres.
     pub tap_to_lock: bool,
     pub max_recording_secs: u32,
@@ -268,6 +270,8 @@ pub struct Settings {
     pub meeting_whisper_model: String,
     /// Reuniões: a IA revisa o texto transcrito antes do resumo.
     pub meeting_cleanup: bool,
+    /// Reuniões: avisar quando um app de chamada (Teams, Zoom, Meet...) começa a usar o microfone.
+    pub meeting_detect: bool,
 
     /// Identificador opaco desta máquina para o "Sign in with ChatGPT" (urn:uuid:...).
     pub chatgpt_host_id: String,
@@ -301,6 +305,7 @@ impl Default for Settings {
             microphone: None,
             hotkey_dictate: vec![vk::CONTROL, vk::WIN],
             hotkey_command: vec![vk::CONTROL, vk::WIN, vk::ALT],
+            hotkey_meeting: vec![vk::CONTROL, vk::WIN, 0x4D], // M
             tap_to_lock: true,
             max_recording_secs: 600,
             asr_provider: AsrProvider::OpenAI,
@@ -336,6 +341,7 @@ impl Default for Settings {
             skip_format_when_clean: true,
             meeting_whisper_model: String::new(),
             meeting_cleanup: false,
+            meeting_detect: true,
             chatgpt_host_id: String::new(),
             chatgpt_model: String::new(),
             chatgpt_client_id: String::new(),

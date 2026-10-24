@@ -92,6 +92,7 @@ pub struct Shared {
     pub overlay: Overlay,
     pub status: Arc<Mutex<Status>>,
     pub repaint: egui::Context,
+    pub meeting: crate::meeting::Session,
 }
 
 impl Shared {
@@ -159,6 +160,11 @@ fn on_hotkey(
         shared.update(|s| s.captured_hotkey = Some(keys));
         return state;
     }
+    if let HotkeyEvent::Meeting = ev {
+        let state = if matches!(state, State::Recording(_)) { cancel(shared, "") } else { state };
+        toggle_meeting(shared);
+        return state;
+    }
     match state {
         State::Idle => match ev {
             HotkeyEvent::DictateDown => start(shared, Mode::Dictate),
@@ -207,6 +213,22 @@ fn on_hotkey(
             State::Processing(flag)
         }
     }
+}
+
+pub fn toggle_meeting(shared: &Shared) {
+    let (recording, active) = {
+        let l = shared.meeting.lock();
+        (l.recording, l.active())
+    };
+    if recording {
+        crate::meeting::stop(&shared.meeting);
+        shared.overlay.notice("Reunião encerrada, resumindo…");
+    } else if active {
+        shared.overlay.notice("A reunião anterior ainda está sendo resumida");
+    } else {
+        crate::meeting::start(&shared.meeting, shared.overlay.clone(), shared.repaint.clone());
+    }
+    shared.repaint.request_repaint();
 }
 
 fn set_recording_overlay(shared: &Shared, rec: &Rec) {

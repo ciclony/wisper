@@ -3,6 +3,7 @@
 
 mod audio;
 mod autostart;
+mod calls;
 mod chatgpt;
 mod context;
 mod engine;
@@ -133,7 +134,7 @@ fn main() -> eframe::Result<()> {
     let audio = audio::AudioService::start();
     let overlay = overlay::Overlay::start(audio.level.clone(), true);
     let (hk_tx, hk_rx) = unbounded();
-    let hotkeys = (settings.hotkey_dictate.clone(), settings.hotkey_command.clone());
+    let hotkeys = (settings.hotkey_dictate.clone(), settings.hotkey_command.clone(), settings.hotkey_meeting.clone());
     if settings.autostart {
         autostart::set(true); // mantém o caminho do executável atualizado
     }
@@ -166,13 +167,15 @@ fn main() -> eframe::Result<()> {
                 overlay,
                 status: Arc::new(Mutex::new(Status::default())),
                 repaint: ctx.clone(),
+                meeting: Default::default(),
             };
             engine::spawn(shared.clone(), hk_rx, cmd_rx);
+            calls::watch(shared.clone());
             // O hook é instalado só depois da janela existir: hooks de teclado formam uma
             // corrente (o mais recente é chamado primeiro) e o winit instala o seu próprio,
             // que não repassa as teclas quando a nossa janela está em foco.
             unregister_raw_keyboard();
-            hotkey::start(hk_tx, hotkeys.0, hotkeys.1);
+            hotkey::start(hk_tx, hotkeys.0, hotkeys.1, hotkeys.2);
 
             // Ícone na bandeja do sistema.
             let menu = Menu::new();
