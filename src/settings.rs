@@ -264,6 +264,11 @@ pub struct Settings {
     /// (Gemini Live no modo SMART) e o estilo não pede mudança de tom.
     pub skip_format_when_clean: bool,
 
+    /// Reuniões: modelo do Whisper local só para elas (vazio = o mesmo do ditado).
+    pub meeting_whisper_model: String,
+    /// Reuniões: a IA revisa o texto transcrito antes do resumo.
+    pub meeting_cleanup: bool,
+
     /// Identificador opaco desta máquina para o "Sign in with ChatGPT" (urn:uuid:...).
     pub chatgpt_host_id: String,
     /// Modelo do ChatGPT escolhido (slug da lista da conta).
@@ -329,6 +334,8 @@ impl Default for Settings {
             stream_audio: true,
             compress_audio: true,
             skip_format_when_clean: true,
+            meeting_whisper_model: String::new(),
+            meeting_cleanup: false,
             chatgpt_host_id: String::new(),
             chatgpt_model: String::new(),
             chatgpt_client_id: String::new(),

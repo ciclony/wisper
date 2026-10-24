@@ -818,7 +818,7 @@ impl Segmenter {
 }
 
 /// Dica para o reconhecedor: o dicionário e o fim do que já foi transcrito (continuidade).
-fn chunk_hint(base: &str, texts: &[String]) -> String {
+pub(crate) fn chunk_hint(base: &str, texts: &[String]) -> String {
     let previous = texts.join(" ");
     let tail: String = previous.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
     [base, tail.as_str()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(". ")

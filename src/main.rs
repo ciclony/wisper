@@ -22,6 +22,7 @@ mod prompts;
 mod providers;
 mod selftest;
 mod settings;
+mod speakers;
 mod stream;
 mod textfix;
 mod ui;

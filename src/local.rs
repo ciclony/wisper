@@ -153,6 +153,17 @@ pub const LLM_MODELS: [ModelInfo; 3] = [
     },
 ];
 
+/// Impressão de voz para saber quem fala nas reuniões (CAM++ do 3D-Speaker, roda no processador).
+pub const SPEAKER_MODEL: ModelInfo = ModelInfo {
+    id: "voices",
+    file: "3dspeaker_campplus_sv_zh_en_16k-common_advanced.onnx",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+    label: "Reconhecimento de vozes",
+    description: "Identifica quem está falando nas reuniões.",
+    size_mb: 27,
+    reasoning: false,
+};
+
 pub fn whisper_model(id: &str) -> &'static ModelInfo {
     WHISPER_MODELS.iter().find(|m| m.id == id).unwrap_or(&WHISPER_MODELS[2])
 }
@@ -300,7 +311,8 @@ pub struct LocalManager {
     root: PathBuf,
     downloads: Mutex<HashMap<String, Download>>,
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    whisper: Mutex<Option<Server>>,
+    /// Até dois Whisper carregados (o do ditado e o das reuniões), o usado por último primeiro.
+    whisper: Mutex<Vec<Server>>,
     llama: Mutex<Option<Server>>,
     whisper_state: Mutex<ServerState>,
     llama_state: Mutex<ServerState>,
@@ -323,7 +335,7 @@ impl LocalManager {
             root,
             downloads: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
-            whisper: Mutex::new(None),
+            whisper: Mutex::new(Vec::new()),
             llama: Mutex::new(None),
             whisper_state: Mutex::new(ServerState::Stopped),
             llama_state: Mutex::new(ServerState::Stopped),
@@ -406,10 +418,14 @@ impl LocalManager {
             let cb = on_progress.clone();
             self.spawn_download(engine.download_id(), engine.url(), DownloadKind::Engine(engine), move || cb());
         }
+        self.install_model(model, move || on_progress());
+    }
+
+    /// Baixa (em segundo plano) só o modelo, se ainda não existir.
+    pub fn install_model(&'static self, model: &'static ModelInfo, on_progress: impl Fn() + Send + Sync + 'static) {
         let id = format!("model:{}", model.id);
         if !self.model_installed(model) && !self.is_downloading(&id) {
-            let cb = on_progress.clone();
-            self.spawn_download(id, model.url.into(), DownloadKind::Model(model), move || cb());
+            self.spawn_download(id, model.url.into(), DownloadKind::Model(model), on_progress);
         }
     }
 
@@ -421,13 +437,13 @@ impl LocalManager {
 
     pub fn remove_model(&self, m: &ModelInfo) -> anyhow::Result<()> {
         // Se o modelo estiver carregado, encerra o servidor antes de apagar.
-        for (slot, state) in [(&self.whisper, &self.whisper_state), (&self.llama, &self.llama_state)] {
-            let mut s = slot.lock();
-            if s.as_ref().is_some_and(|srv| srv.model == self.model_path(m)) {
-                *s = None;
-                *state.lock() = ServerState::Stopped;
-            }
+        self.unload_whisper(m);
+        let mut s = self.llama.lock();
+        if s.as_ref().is_some_and(|srv| srv.model == self.model_path(m)) {
+            *s = None;
+            *self.llama_state.lock() = ServerState::Stopped;
         }
+        drop(s);
         std::fs::remove_file(self.model_path(m)).context("não foi possível apagar o modelo")?;
         self.downloads.lock().remove(&format!("model:{}", m.id));
         Ok(())
@@ -600,13 +616,15 @@ impl LocalManager {
         if engine == Engine::WhisperVulkan {
             self.unpack_vulkan()?;
         }
-        let mut slot = self.whisper.lock();
-        if let Some(srv) = slot.as_mut() {
-            if srv.alive() && srv.model == path && srv.engine == engine && srv.no_gpu == no_gpu {
-                return Ok(srv.url());
-            }
+        let mut slots = self.whisper.lock();
+        if let Some(i) = slots.iter_mut().position(|srv| srv.alive() && srv.model == path && srv.engine == engine && srv.no_gpu == no_gpu) {
+            let srv = slots.remove(i);
+            let url = srv.url();
+            slots.insert(0, srv);
+            return Ok(url);
         }
-        *slot = None;
+        slots.retain_mut(|srv| srv.alive() && srv.model != path);
+        slots.truncate(1);
         *self.whisper_state.lock() = ServerState::Loading;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
         let args: Vec<String> = vec![
@@ -638,7 +656,7 @@ impl LocalManager {
         }
         let result = result.map(|srv| {
             let url = srv.url();
-            *slot = Some(srv);
+            slots.insert(0, srv);
             url
         });
         *self.whisper_state.lock() = match &result {
@@ -706,8 +724,17 @@ impl LocalManager {
         result
     }
 
+    /// Descarrega um modelo do Whisper, se estiver carregado (libera a memória da placa).
+    pub fn unload_whisper(&self, m: &ModelInfo) {
+        let mut slots = self.whisper.lock();
+        slots.retain(|srv| srv.model != self.model_path(m));
+        if slots.is_empty() {
+            *self.whisper_state.lock() = ServerState::Stopped;
+        }
+    }
+
     pub fn unload_all(&self) {
-        *self.whisper.lock() = None;
+        self.whisper.lock().clear();
         *self.llama.lock() = None;
         *self.whisper_state.lock() = ServerState::Stopped;
         *self.llama_state.lock() = ServerState::Stopped;
@@ -833,6 +860,30 @@ mod tests {
         assert_eq!(amd.whisper_engine(false), vulkan);
         // Detecção real (sem placa no CI, só não pode falhar).
         println!("{}", detect_hardware().summary());
+    }
+
+    /// Dois modelos do Whisper ao mesmo tempo (ditado + reunião) sem recarregar:
+    /// `WISPER_SECOND_WHISPER=base cargo test two_whisper_models -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn two_whisper_models() {
+        let lm = manager();
+        let main = crate::settings::global().read().local_whisper();
+        let other = whisper_model(&std::env::var("WISPER_SECOND_WHISPER").unwrap());
+        lm.install_model(other, || {});
+        while !lm.model_installed(other) {
+            assert!(lm.download_of(&format!("model:{}", other.id)).and_then(|d| d.error).is_none());
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let a = lm.ensure_whisper(main, false).unwrap();
+        let b = lm.ensure_whisper(other, false).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(lm.ensure_whisper(main, false).unwrap(), a);
+        assert_eq!(lm.ensure_whisper(other, false).unwrap(), b);
+        assert!(t0.elapsed() < Duration::from_millis(100), "recarregou: {:?}", t0.elapsed());
+        lm.unload_whisper(other);
+        assert_eq!(lm.whisper.lock().len(), 1);
+        println!("{a} / {b}: sem recarregar");
     }
 
     #[test]

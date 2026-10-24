@@ -1,0 +1,4 @@
+# CRT estático: a sherpa-onnx (reconhecimento de vozes) vem compilada com /MT; e o exe
+# deixa de depender do Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

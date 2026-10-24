@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use parking_lot::Mutex;
 
-use super::theme::{self, icon, palette};
+use super::theme::{self, Palette, icon, palette};
 use super::widgets::*;
 use crate::audio;
 use crate::engine::{EngineCmd, Shared, UiPhase};
@@ -99,6 +99,8 @@ pub struct WisperApp {
     scroll_top: bool,
     chat: Arc<Mutex<ChatState>>,
     meeting: crate::meeting::Session,
+    /// Pessoa da reunião com o nome em edição: (índice, texto).
+    meeting_rename: Option<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -164,6 +166,7 @@ impl WisperApp {
             scroll_top: false,
             chat: Arc::default(),
             meeting: crate::meeting::Session::default(),
+            meeting_rename: None,
         }
     }
 
@@ -685,16 +688,17 @@ impl WisperApp {
     // ------------------------------------------------------------------- Reuniões
 
     fn page_meetings(&mut self, ui: &mut egui::Ui) {
-        use crate::meeting::{self, Who};
-        let p = palette(ui.ctx());
+        use crate::meeting;
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
         page_header(
             ui,
             "Reuniões",
-            "Grava o seu microfone e o som do computador (as outras pessoas da chamada), transcreve e resume. Funciona com Teams, Zoom, Meet ou qualquer outro app.",
+            "Grava o seu microfone e o som do computador, transcreve, identifica quem fala e resume. Funciona com Teams, Zoom, Meet ou qualquer outro app.",
         );
-        let (recording, busy, started, error, lines) = {
+        let (recording, busy, started, error) = {
             let l = self.meeting.lock();
-            (l.recording, l.busy.clone(), l.started, l.error.clone(), l.lines.clone())
+            (l.recording, l.busy.clone(), l.started, l.error.clone())
         };
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -711,11 +715,29 @@ impl WisperApp {
                     ui.spinner();
                     ui.label(RichText::new(step).color(p.text_muted));
                 } else if primary_button(ui, "Iniciar gravação").clicked() {
-                    meeting::start(&self.meeting, self.shared.overlay.clone(), ui.ctx().clone());
+                    self.meeting_rename = None;
+                    meeting::start(&self.meeting, self.shared.overlay.clone(), ctx.clone());
                 }
             });
             ui.add_space(4.0);
-            muted(ui, "Avise os participantes de que a reunião está sendo gravada. Use fone de ouvido: sem ele, o microfone também capta as outras pessoas.");
+            muted(ui, "Avise os participantes de que a reunião está sendo gravada. O Wisper tira do microfone o som que sai das caixas, mas com fone de ouvido o resultado é melhor.");
+            if recording || busy.is_some() {
+                return;
+            }
+            ui.add_space(6.0);
+            let s = self.settings();
+            if s.llm_provider != LlmProvider::None {
+                let mut cleanup = s.meeting_cleanup;
+                setting_row(ui, "Revisar o texto com a IA", "No final, corrige pontuação, nomes e palavras mal reconhecidas antes do resumo.", |ui| {
+                    toggle(ui, &mut cleanup);
+                });
+                if cleanup != s.meeting_cleanup {
+                    self.edit(&ctx, |x| x.meeting_cleanup = cleanup);
+                }
+            }
+            if s.asr_provider == AsrProvider::Local {
+                self.meeting_model_row(ui, &s);
+            }
         });
         if let Some(e) = &error {
             ui.add_space(8.0);
@@ -723,18 +745,70 @@ impl WisperApp {
                 self.meeting.lock().error = None;
             }
         }
+        let (lines, people, names): (Vec<_>, Vec<_>, Vec<String>) = {
+            let l = self.meeting.lock();
+            let names = l.lines.iter().map(|x| l.name(x).to_string()).collect();
+            (l.lines.clone(), l.speakers.clone(), names)
+        };
         if !lines.is_empty() {
             ui.add_space(12.0);
             card(ui, |ui| {
                 section_title(ui, icon::HISTORY, "Transcrição");
-                for l in &lines {
+                if !people.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for (i, sp) in people.iter().enumerate() {
+                            if let Some((idx, text)) = &mut self.meeting_rename
+                                && *idx == i
+                            {
+                                let r = ui.add(TextEdit::singleline(text).desired_width(160.0));
+                                r.request_focus();
+                                if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
+                                    self.meeting_rename = None;
+                                } else if r.lost_focus() {
+                                    let name = text.clone();
+                                    self.meeting_rename = None;
+                                    meeting::rename(&self.meeting, i, &name);
+                                }
+                                continue;
+                            }
+                            ui.label(RichText::new("●").size(12.0).color(speaker_color(&p, i, sp.me)));
+                            ui.label(semibold(&sp.name, 13.5).color(p.text));
+                            if icon_button(ui, '\u{E70F}', "Corrigir o nome (o Wisper lembra desta voz nas próximas reuniões)").clicked() {
+                                self.meeting_rename = Some((i, sp.name.clone()));
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                for (l, name) in lines.iter().zip(&names) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{:02}:{:02}", l.at / 60, l.at % 60)).size(12.5).color(p.text_muted));
-                        let color = if l.who == Who::Me { p.accent } else { p.success };
-                        ui.label(semibold(l.who.label(), 13.5).color(color));
+                        let color = match l.speaker.and_then(|i| people.get(i).map(|s| (i, s.me))) {
+                            Some((i, me)) => speaker_color(&p, i, me),
+                            None if l.who == meeting::Who::Me => p.accent,
+                            None => p.success,
+                        };
+                        ui.label(semibold(name, 13.5).color(color));
                         ui.label(RichText::new(&l.text).size(14.0).color(p.text));
                     });
                 }
+            });
+        }
+        let voices = crate::speakers::known();
+        if !voices.is_empty() {
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                section_title(ui, icon::PEOPLE, "Vozes conhecidas");
+                muted(ui, "Pessoas que o Wisper reconhece pela voz. Remova uma voz se o nome estiver aparecendo para a pessoa errada.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    for v in &voices {
+                        if chip(ui, &v.name) {
+                            crate::speakers::forget(&v.name);
+                        }
+                    }
+                });
             });
         }
         ui.add_space(12.0);
@@ -1288,6 +1362,55 @@ impl WisperApp {
                 }
             }
         });
+    }
+
+    /// Modelo do Whisper local só para as reuniões (mais preciso; a velocidade importa menos).
+    fn meeting_model_row(&mut self, ui: &mut egui::Ui, s: &Settings) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        let lm = crate::local::manager();
+        let dictation = s.local_whisper();
+        let chosen = (!s.meeting_whisper_model.is_empty()).then(|| crate::local::whisper_model(&s.meeting_whisper_model));
+        let label = |m: Option<&crate::local::ModelInfo>| match m {
+            Some(m) => m.label.to_string(),
+            None => format!("Mesmo do ditado ({})", dictation.label),
+        };
+        let mut pick = None;
+        setting_row(ui, "Modelo de transcrição", "Um modelo maior erra menos; fica carregado só durante a reunião.", |ui| {
+            let combo = egui::ComboBox::from_id_salt("meeting-model").selected_text(label(chosen)).width(240.0).show_ui(ui, |ui| {
+                if ui.selectable_label(chosen.is_none(), label(None)).clicked() {
+                    pick = Some(String::new());
+                }
+                for m in crate::local::WHISPER_MODELS.iter().filter(|m| m.id != dictation.id) {
+                    if ui.selectable_label(chosen.is_some_and(|c| c.id == m.id), m.label).clicked() {
+                        pick = Some(m.id.to_string());
+                    }
+                }
+            });
+            a11y_name(&combo.response, egui::Role::ComboBox, "Modelo de transcrição das reuniões");
+        });
+        if let Some(m) = chosen.filter(|m| !lm.model_installed(m)) {
+            ui.horizontal(|ui| {
+                muted(ui, format!("O {} ainda não foi baixado; até lá, as reuniões usam o modelo do ditado.", m.label));
+                match lm.download_of(&format!("model:{}", m.id)) {
+                    Some(d) if !d.finished => {
+                        ui.add(egui::ProgressBar::new(d.fraction()).desired_width(120.0).text(RichText::new(format!("{:.0}%", d.fraction() * 100.0)).size(12.0)));
+                    }
+                    d => {
+                        if ghost_button(ui, Some('\u{E896}'), &format!("Baixar ({})", format_size(m.size_mb))).clicked() {
+                            let c = ctx.clone();
+                            lm.install(lm.hardware.whisper_engine(s.whisper_force_cpu), m, move || c.request_repaint());
+                        }
+                        if let Some(e) = d.and_then(|d| d.error) {
+                            ui.label(icon_text(icon::WARNING, 13.0, p.danger)).on_hover_text(e);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(id) = pick {
+            self.edit(&ctx, |x| x.meeting_whisper_model = id);
+        }
     }
 
     fn local_model_row(&mut self, ui: &mut egui::Ui, whisper: bool, m: &'static crate::local::ModelInfo, recommended: bool) {
@@ -1906,6 +2029,12 @@ fn test_row(ui: &mut egui::Ui, slot: &TestSlot, label: &str, run: impl FnOnce() 
     });
 }
 
+/// Cor de cada pessoa na transcrição da reunião (o usuário fica com a cor de destaque).
+fn speaker_color(p: &Palette, index: usize, me: bool) -> Color32 {
+    let colors = [p.success, p.warning, Color32::from_rgb(0x38, 0xBD, 0xF8), Color32::from_rgb(0xF4, 0x72, 0xB6), Color32::from_rgb(0xFB, 0x92, 0x3C)];
+    if me { p.accent } else { colors[index % colors.len()] }
+}
+
 fn format_size(mb: u64) -> String {
     if mb >= 1024 { format!("{:.1} GB", mb as f64 / 1024.0).replace('.', ",") } else { format!("{mb} MB") }
 }
@@ -2045,16 +2174,22 @@ mod screenshots {
         // Reunião em andamento.
         let mut h = harness(Settings::default(), Page::Meetings, 740.0);
         {
-            use crate::meeting::{Line, Who};
+            use crate::meeting::{Line, Speaker, Who};
             let mut l = h.state_mut().meeting.lock();
             l.recording = true;
             l.started = Some(chrono::Local::now() - chrono::Duration::seconds(754));
+            l.speakers = vec![Speaker::named("Mariana", false), Speaker::named("Você", true), Speaker::named("Pessoa 1", false)];
             l.lines = vec![
-                Line { at: 2, who: Who::Others, text: "Bom dia a todos. Vamos revisar o lançamento da versão 2.".into() },
-                Line { at: 14, who: Who::Me, text: "Concordo com sexta-feira, eu reviso os testes até quinta.".into() },
+                Line::new(2, Who::Others, Some(0), "Bom dia a todos. Vamos revisar o lançamento da versão 2."),
+                Line::new(9, Who::Others, Some(2), "Eu ainda preciso fechar as notas de versão."),
+                Line::new(14, Who::Me, Some(1), "Concordo com sexta-feira, eu reviso os testes até quinta."),
             ];
         }
         h.run_steps(2);
         h.render().expect("render").save(dir.join("reunioes.png")).unwrap();
+        // Antes de gravar, com a IA local: opções de revisão e de modelo.
+        let local = Settings { asr_provider: AsrProvider::Local, llm_provider: LlmProvider::Local, meeting_whisper_model: "large".into(), ..Settings::default() };
+        let mut h = harness(local, Page::Meetings, 600.0);
+        h.render().expect("render").save(dir.join("reunioes-opcoes.png")).unwrap();
     }
 }
