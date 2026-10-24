@@ -19,6 +19,7 @@ fn step(name: &str, r: anyhow::Result<String>) -> bool {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
@@ -551,6 +552,7 @@ fn real_providers(args: &[String]) -> bool {
 pub fn engine_e2e() -> i32 {
     use crate::hotkey::HotkeyEvent;
     use std::sync::Arc;
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }

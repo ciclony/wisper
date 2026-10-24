@@ -3,17 +3,26 @@
 //!
 //! Suporta combinações só de modificadores (ex.: Ctrl+Win, Alt Direito),
 //! que `RegisterHotKey` não consegue registrar.
+//!
+//! No Linux os atalhos vêm do portal GlobalShortcuts (`linux/shortcuts.rs`); os códigos de
+//! tecla do Windows continuam sendo o formato salvo nas configurações.
 
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use crossbeam_channel::Sender;
+#[cfg(windows)]
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
     SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
@@ -57,11 +66,13 @@ pub enum HotkeyEvent {
     Captured(Vec<u32>),
 }
 
+#[cfg(windows)]
 struct Shared {
     tx: Sender<HotkeyEvent>,
     cfg: Mutex<Config>,
 }
 
+#[cfg(windows)]
 #[derive(Default, Clone)]
 struct Config {
     dictate: Vec<u32>,
@@ -72,12 +83,14 @@ struct Config {
     enabled: bool,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq)]
 enum Active {
     Dictate,
     Command,
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 struct Local {
     pressed: Vec<u32>,
@@ -87,12 +100,16 @@ struct Local {
     capture: Vec<u32>,
 }
 
+#[cfg(windows)]
 static SHARED: OnceLock<Shared> = OnceLock::new();
+#[cfg(windows)]
 const TEST_MARKER: usize = 0x5749_5350;
+#[cfg(windows)]
 thread_local! {
     static LOCAL: RefCell<Local> = RefCell::new(Local::default());
 }
 
+#[cfg(windows)]
 pub fn start(tx: Sender<HotkeyEvent>, dictate: Vec<u32>, command: Vec<u32>, meeting: Vec<u32>) {
     let _ = SHARED.set(Shared {
         tx,
@@ -115,6 +132,7 @@ pub fn start(tx: Sender<HotkeyEvent>, dictate: Vec<u32>, command: Vec<u32>, meet
         .expect("thread do hook");
 }
 
+#[cfg(windows)]
 pub fn set_hotkeys(dictate: Vec<u32>, command: Vec<u32>, meeting: Vec<u32>) {
     if let Some(s) = SHARED.get() {
         let mut c = s.cfg.lock();
@@ -124,12 +142,14 @@ pub fn set_hotkeys(dictate: Vec<u32>, command: Vec<u32>, meeting: Vec<u32>) {
     }
 }
 
+#[cfg(windows)]
 pub fn set_recording(recording: bool) {
     if let Some(s) = SHARED.get() {
         s.cfg.lock().recording = recording;
     }
 }
 
+#[cfg(windows)]
 /// Próxima combinação pressionada será devolvida como `HotkeyEvent::Captured`.
 pub fn begin_capture() {
     if let Some(s) = SHARED.get() {
@@ -137,12 +157,14 @@ pub fn begin_capture() {
     }
 }
 
+#[cfg(windows)]
 pub fn cancel_capture() {
     if let Some(s) = SHARED.get() {
         s.cfg.lock().capturing = false;
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn key_matches(combo_key: u32, pressed: u32) -> bool {
     match combo_key {
         vk::CONTROL => matches!(pressed, vk::LCONTROL | vk::RCONTROL | vk::CONTROL),
@@ -153,20 +175,24 @@ fn key_matches(combo_key: u32, pressed: u32) -> bool {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn combo_matches(combo: &[u32], pressed: &[u32]) -> bool {
     !combo.is_empty()
         && pressed.len() == combo.len()
         && combo.iter().all(|c| pressed.iter().any(|p| key_matches(*c, *p)))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn in_combo(combo: &[u32], key: u32) -> bool {
     combo.iter().any(|c| key_matches(*c, key))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_win(key: u32) -> bool {
     key == vk::LWIN || key == vk::RWIN
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 /// Normaliza teclas capturadas: Ctrl/Shift/Win viram genéricas; Alt mantém o lado
 /// (Alt Direito sozinho é um atalho popular).
 fn normalize(keys: &[u32]) -> Vec<u32> {
@@ -195,6 +221,7 @@ fn normalize(keys: &[u32]) -> Vec<u32> {
     out
 }
 
+#[cfg(windows)]
 pub fn send_key(vk_code: u32, up: bool) {
     let input = INPUT {
         r#type: INPUT_KEYBOARD,
@@ -213,11 +240,13 @@ pub fn send_key(vk_code: u32, up: bool) {
     }
 }
 
+#[cfg(windows)]
 pub fn mask_win() {
     send_key(vk::MASK, false);
     send_key(vk::MASK, true);
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let next = || unsafe { CallNextHookEx(None, code, wparam, lparam) };
     if code < 0 {
@@ -343,6 +372,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
     if swallow { LRESULT(1) } else { next() }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "linux/shortcuts.rs"]
+mod portal;
+#[cfg(target_os = "linux")]
+pub use portal::*;
 
 #[cfg(test)]
 mod tests {

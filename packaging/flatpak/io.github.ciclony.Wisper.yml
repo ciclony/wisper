@@ -1,0 +1,80 @@
+# Pacote Flatpak do Wisper para Linux. Gerado pelo .github/workflows/linux.yml; para
+# compilar à mão (na pasta app/):
+#   flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/io.github.ciclony.Wisper.yml
+# Os módulos baixam dependências durante a compilação (crates, bibliotecas do sherpa-onnx),
+# por isso usam --share=network: serve para compilar localmente, não para o Flathub.
+id: io.github.ciclony.Wisper
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: wisper
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  # Microfone e o som do computador (reuniões).
+  - --socket=pulseaudio
+  # Placa de vídeo (Vulkan) para a IA local.
+  - --device=dri
+  # Ícone na bandeja.
+  - --talk-name=org.kde.StatusNotifierWatcher
+  # Chaveiro do sistema, quando não há o portal de segredos.
+  - --talk-name=org.freedesktop.secrets
+modules:
+  # Servidores da IA local, com Vulkan (NVIDIA, AMD e Intel) e o processador como reserva.
+  # As versões acompanham WHISPER_RELEASE e LLAMA_RELEASE em src/local.rs.
+  - name: whisper-server
+    buildsystem: simple
+    build-commands:
+      - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
+        -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DWHISPER_SDL2=OFF
+        -DWHISPER_BUILD_TESTS=OFF
+      - cmake --build build --target whisper-server -j $FLATPAK_BUILDER_N_JOBS
+      - install -Dm755 build/bin/whisper-server /app/bin/whisper-server
+      - install -Dm644 LICENSE /app/share/licenses/whisper.cpp/LICENSE
+    sources:
+      - type: git
+        url: https://github.com/ggml-org/whisper.cpp.git
+        tag: b5454
+        commit: d1be6fde11ac6e0407606b4e42fe72d34add8037
+
+  - name: llama-server
+    buildsystem: simple
+    build-commands:
+      - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
+        -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF
+        -DLLAMA_BUILD_TESTS=OFF
+      - cmake --build build --target llama-server -j $FLATPAK_BUILDER_N_JOBS
+      - install -Dm755 build/bin/llama-server /app/bin/llama-server
+      - install -Dm644 LICENSE /app/share/licenses/llama.cpp/LICENSE
+    sources:
+      - type: git
+        url: https://github.com/ggml-org/llama.cpp.git
+        tag: b11711
+        commit: 9d1e03616efb7520514d65552c7376296ef9208f
+
+  - name: wisper
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      build-args:
+        - --share=network
+      env:
+        CARGO_HOME: /run/build/wisper/cargo
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/wisper /app/bin/wisper
+      - install -Dm644 packaging/flatpak/io.github.ciclony.Wisper.desktop /app/share/applications/io.github.ciclony.Wisper.desktop
+      - install -Dm644 packaging/flatpak/io.github.ciclony.Wisper.metainfo.xml /app/share/metainfo/io.github.ciclony.Wisper.metainfo.xml
+      - install -Dm644 packaging/flatpak/io.github.ciclony.Wisper.png /app/share/icons/hicolor/256x256/apps/io.github.ciclony.Wisper.png
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - dist
+          - build-flatpak
+          - .flatpak-builder

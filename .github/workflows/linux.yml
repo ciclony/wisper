@@ -1,0 +1,56 @@
+# Linux: testes no Ubuntu (com capturas de tela da interface) e o pacote Flatpak
+# (baixável na aba Actions como Wisper-Linux).
+name: Linux
+
+on:
+  push:
+    branches: [main, linux]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependências
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libssl-dev pkg-config mesa-vulkan-drivers fonts-noto-core
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Testes
+        run: cargo test --locked
+      - name: Capturas de tela (interface renderizada fora da tela)
+        run: cargo test --locked screenshots -- --ignored
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: capturas-linux
+          path: target/screenshots/*
+          retention-days: 14
+
+  flatpak:
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: Wisper.flatpak
+          manifest-path: packaging/flatpak/io.github.ciclony.Wisper.yml
+          cache-key: flatpak-builder-${{ hashFiles('packaging/flatpak/*.yml') }}
+          upload-artifact: false
+      - name: Conferir o pacote
+        run: |
+          flatpak install --user -y --noninteractive ./Wisper.flatpak
+          missing=$(flatpak run --command=sh io.github.ciclony.Wisper -c 'ldd /app/bin/wisper /app/bin/whisper-server /app/bin/llama-server' | grep "not found" || true)
+          if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
+          flatpak run --command=llama-server io.github.ciclony.Wisper --list-devices || true
+          flatpak run --command=whisper-server io.github.ciclony.Wisper --help | head -5
+          ls -la Wisper.flatpak
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Wisper-Linux
+          path: Wisper.flatpak
+          retention-days: 30

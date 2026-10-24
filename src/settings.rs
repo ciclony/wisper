@@ -1,5 +1,6 @@
 //! Configurações persistidas em `%APPDATA%\Wisper\settings.json`.
-//! Chaves de API são cifradas com DPAPI (vinculadas ao usuário do Windows).
+//! Chaves de API são cifradas com DPAPI (vinculadas ao usuário do Windows); no Linux ficam
+//! no chaveiro do sistema.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -393,6 +394,11 @@ impl Settings {
         let tmp = path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(self) {
             if std::fs::write(&tmp, json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = std::fs::rename(&tmp, &path);
             }
         }

@@ -5,9 +5,13 @@
 //! `%LOCALAPPDATA%\Wisper\local`, sobe `whisper-server` / `llama-server` como processos
 //! filhos (sem janela, presos a um Job Object que os encerra junto com o app) e conversa
 //! com eles por HTTP em 127.0.0.1. O modelo fica carregado na GPU entre um ditado e outro.
+//!
+//! No Linux os dois servidores (Vulkan, que também roda no processador) vêm no pacote
+//! Flatpak, ao lado do `wisper`; só os modelos são baixados.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,7 +28,15 @@ use serde_json::json;
 const WHISPER_RELEASE: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454";
 /// whisper-server com Vulkan (AMD/Intel), compilado por .github/workflows/whisper-vulkan.yml
 /// e embutido pelo tools/package.ps1; vazio em compilações sem ele.
+#[cfg(windows)]
 const WHISPER_VULKAN_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whisper-vulkan.zip"));
+#[cfg(not(windows))]
+const WHISPER_VULKAN_ZIP: &[u8] = &[];
+
+/// Há whisper-server com Vulkan: embutido no app (Windows) ou no pacote (Linux).
+fn vulkan_whisper() -> bool {
+    cfg!(target_os = "linux") || !WHISPER_VULKAN_ZIP.is_empty()
+}
 const LLAMA_RELEASE: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b11711";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -46,6 +58,9 @@ impl Engine {
         }
     }
     fn url(self) -> String {
+        if cfg!(target_os = "linux") {
+            return String::new(); // os servidores vêm no pacote
+        }
         match self {
             Engine::WhisperCuda => format!("{WHISPER_RELEASE}/whisper-bin-win-cuda-12.4.0-x64.zip"),
             Engine::WhisperCpu => format!("{WHISPER_RELEASE}/whisper-bin-x64.zip"),
@@ -54,10 +69,11 @@ impl Engine {
         }
     }
     fn exe(self) -> &'static str {
-        match self {
+        let name = match self {
             Engine::WhisperCuda | Engine::WhisperVulkan | Engine::WhisperCpu => "whisper-server.exe",
             Engine::LlamaVulkan => "llama-server.exe",
-        }
+        };
+        if cfg!(windows) { name } else { name.trim_end_matches(".exe") }
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -189,7 +205,7 @@ impl Hardware {
             Engine::WhisperCpu
         } else if self.nvidia {
             Engine::WhisperCuda
-        } else if self.gpu_name.is_some() && !WHISPER_VULKAN_ZIP.is_empty() {
+        } else if self.gpu_name.is_some() && vulkan_whisper() {
             Engine::WhisperVulkan
         } else {
             Engine::WhisperCpu
@@ -222,7 +238,44 @@ impl Hardware {
     }
 }
 
+/// Placas de vídeo pelo Vulkan, perguntando ao llama-server do pacote; fica com a de mais
+/// memória (ex.: "  Vulkan0: NVIDIA GeForce RTX 4070 (12282 MiB, 11500 MiB free)").
+#[cfg(target_os = "linux")]
+fn detect_hardware() -> Hardware {
+    let Some(exe) = bundled_exe(Engine::LlamaVulkan) else { return Hardware::default() };
+    let Ok(out) = Command::new(exe).arg("--list-devices").stdin(Stdio::null()).output() else { return Hardware::default() };
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    parse_devices(&text)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_devices(text: &str) -> Hardware {
+    let mut best: Option<(String, u64)> = None;
+    for line in text.lines() {
+        let Some((_, rest)) = line.trim().split_once(": ") else { continue };
+        let Some((name, mem)) = rest.rsplit_once(" (") else { continue };
+        let Some(mib) = mem.split_whitespace().next().and_then(|m| m.parse::<u64>().ok()) else { continue };
+        // Renderização por software não conta como placa de vídeo.
+        let soft = ["llvmpipe", "lavapipe", "swiftshader"].iter().any(|s| name.to_lowercase().contains(s));
+        if !soft && best.as_ref().is_none_or(|b| mib > b.1) {
+            best = Some((name.trim().to_string(), mib));
+        }
+    }
+    match best {
+        Some((name, mib)) => Hardware { nvidia: false, gpu_name: Some(name), vram_gb: (mib + 512) / 1024 },
+        None => Hardware::default(),
+    }
+}
+
+/// Servidor que vem no pacote, ao lado do executável do Wisper.
+#[cfg(target_os = "linux")]
+fn bundled_exe(e: Engine) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(e.exe())).filter(|p| p.exists())
+}
+
 /// Placas de vídeo pelo DXGI (NVIDIA, AMD e Intel); fica com a de mais memória dedicada.
+#[cfg(windows)]
 fn detect_hardware() -> Hardware {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
     let mut best: Option<(String, u32, usize)> = None;
@@ -273,6 +326,7 @@ impl Download {
 
 // ---------------------------------------------------------------- servidores
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct Server {
@@ -316,6 +370,7 @@ pub struct LocalManager {
     llama: Mutex<Option<Server>>,
     whisper_state: Mutex<ServerState>,
     llama_state: Mutex<ServerState>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     job: Mutex<Option<isize>>,
 }
 
@@ -377,6 +432,10 @@ impl LocalManager {
     }
 
     fn find_exe(&self, e: Engine) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if let Some(p) = bundled_exe(e) {
+            return Some(p);
+        }
         let dir = self.engine_dir(e);
         let direct = dir.join(e.exe());
         if direct.exists() {
@@ -541,6 +600,7 @@ impl LocalManager {
     }
 
     /// Mata processos filhos junto com o Wisper (mesmo se o app travar ou for encerrado).
+    #[cfg(windows)]
     fn assign_to_job(&self, child: &Child) {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
@@ -577,8 +637,18 @@ impl LocalManager {
         cmd.args(args)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .current_dir(exe.parent().unwrap_or(Path::new(".")))
-            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // O filho recebe SIGTERM se o Wisper morrer (equivale ao Job Object do Windows).
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
         match log {
             Some(f) => {
                 let f2 = f.try_clone().ok();
@@ -592,6 +662,7 @@ impl LocalManager {
             }
         }
         let child = cmd.spawn().with_context(|| format!("não foi possível iniciar {}", exe.display()))?;
+        #[cfg(windows)]
         self.assign_to_job(&child);
         Ok((child, port))
     }
@@ -856,10 +927,19 @@ mod tests {
         assert_eq!(nvidia.whisper_engine(false), Engine::WhisperCuda);
         assert_eq!(nvidia.whisper_engine(true), Engine::WhisperCpu);
         let amd = Hardware { nvidia: false, gpu_name: Some("Radeon".into()), vram_gb: 16 };
-        let vulkan = if WHISPER_VULKAN_ZIP.is_empty() { Engine::WhisperCpu } else { Engine::WhisperVulkan };
+        let vulkan = if vulkan_whisper() { Engine::WhisperVulkan } else { Engine::WhisperCpu };
         assert_eq!(amd.whisper_engine(false), vulkan);
         // Detecção real (sem placa no CI, só não pode falhar).
         println!("{}", detect_hardware().summary());
+    }
+
+    #[test]
+    fn reads_vulkan_devices() {
+        let out = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4070 (12282 MiB, 11500 MiB free)\n  Vulkan1: llvmpipe (LLVM 19.1.7, 256 bits) (32000 MiB, 32000 MiB free)\n";
+        let hw = parse_devices(out);
+        assert_eq!(hw.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4070"));
+        assert_eq!(hw.vram_gb, 12);
+        assert!(parse_devices("Available devices:\n").gpu_name.is_none());
     }
 
     /// Dois modelos do Whisper ao mesmo tempo (ditado + reunião) sem recarregar:
@@ -887,6 +967,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn bundled_vulkan_engine_extracts() {
         if WHISPER_VULKAN_ZIP.is_empty() {
             return; // compilação sem o motor (ex.: `cargo test` no CI)

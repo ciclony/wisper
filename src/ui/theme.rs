@@ -1,4 +1,5 @@
-//! Tema visual: paletas clara e escura, tipografia Segoe UI e ícones Segoe Fluent.
+//! Tema visual: paletas clara e escura, tipografia Segoe UI e ícones Segoe Fluent
+//! (no Linux, a fonte do sistema e ícones Phosphor).
 
 use std::sync::Arc;
 
@@ -64,6 +65,7 @@ pub fn palette(ctx: &egui::Context) -> Palette {
 }
 
 /// Ícones Segoe Fluent (Windows 11) / MDL2 (Windows 10).
+#[cfg(windows)]
 pub mod icon {
     pub const HOME: char = '\u{E80F}';
     pub const HISTORY: char = '\u{E81C}';
@@ -95,22 +97,91 @@ pub mod icon {
     pub const LINK: char = '\u{E71B}';
     pub const BOLT: char = '\u{E945}';
     pub const PEOPLE: char = '\u{E716}';
+    pub const EDIT: char = '\u{E70F}';
+    pub const FORWARD: char = '\u{E72A}';
+    pub const MONITOR: char = '\u{E7F4}';
+    pub const DOWNLOAD: char = '\u{E896}';
+}
+
+/// Ícones Phosphor (MIT), embutidos: o Linux não tem as fontes de ícones do Windows.
+#[cfg(not(windows))]
+pub mod icon {
+    pub const HOME: char = '\u{E2C2}';
+    pub const HISTORY: char = '\u{E1A0}';
+    pub const BOOK: char = '\u{E0E6}';
+    pub const SNIPPET: char = '\u{E6EE}';
+    pub const STYLE: char = '\u{E6C8}';
+    pub const AI: char = '\u{E6A2}';
+    pub const SETTINGS: char = '\u{E270}';
+    pub const MIC: char = '\u{E326}';
+    pub const COPY: char = '\u{E1CA}';
+    pub const DELETE: char = '\u{E4A6}';
+    pub const SEARCH: char = '\u{E30C}';
+    pub const ADD: char = '\u{E3D4}';
+    pub const CHECK: char = '\u{E182}';
+    pub const WARNING: char = '\u{E4E0}';
+    pub const INFO: char = '\u{E2CE}';
+    pub const KEYBOARD: char = '\u{E2D8}';
+    pub const GLOBE: char = '\u{E288}';
+    pub const KEY: char = '\u{E2D6}';
+    pub const SUN: char = '\u{E472}';
+    pub const MOON: char = '\u{E330}';
+    pub const SYSTEM: char = '\u{E32E}';
+    pub const CLOCK: char = '\u{E19A}';
+    pub const SPEED: char = '\u{E628}';
+    pub const WORDS: char = '\u{E484}';
+    pub const REFRESH: char = '\u{E094}';
+    pub const CLOSE: char = '\u{E4F6}';
+    pub const SHIELD: char = '\u{E40C}';
+    pub const LINK: char = '\u{E2E2}';
+    pub const BOLT: char = '\u{E2DE}';
+    pub const PEOPLE: char = '\u{E4D6}';
+    pub const EDIT: char = '\u{E3B4}';
+    pub const FORWARD: char = '\u{E06C}';
+    pub const MONITOR: char = '\u{E32E}';
+    pub const DOWNLOAD: char = '\u{E20C}';
 }
 
 fn load(path: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// Arquivos de fonte: texto normal, seminegrito, ícones e símbolos (os que existirem).
+#[cfg(windows)]
+fn font_files() -> [Option<Vec<u8>>; 4] {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let f = |name: &str| load(&format!("{windir}\\Fonts\\{name}"));
+    [
+        f("segoeui.ttf"),
+        f("seguisb.ttf").or_else(|| f("segoeuib.ttf")),
+        f("SegoeIcons.ttf").or_else(|| f("segmdl2.ttf")),
+        f("seguisym.ttf"),
+    ]
+}
+
+/// No Linux: a fonte de interface do sistema (fontconfig) e os ícones embutidos.
+#[cfg(not(windows))]
+fn font_files() -> [Option<Vec<u8>>; 4] {
+    let find = |pattern: &str| {
+        let out = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+        load(String::from_utf8_lossy(&out.stdout).trim())
+    };
+    [
+        find("sans-serif:weight=regular"),
+        find("sans-serif:weight=semibold"),
+        Some(include_bytes!("../../assets/fonts/Phosphor.ttf").to_vec()),
+        None,
+    ]
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let f = |name: &str| format!("{windir}\\Fonts\\{name}");
+    let [regular, semibold, icons, symbols] = font_files();
 
-    if let Some(bytes) = load(&f("segoeui.ttf")) {
+    if let Some(bytes) = regular {
         fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
     }
-    let semibold = load(&f("seguisb.ttf")).or_else(|| load(&f("segoeuib.ttf")));
     let mut sb_family = Vec::new();
     if let Some(bytes) = semibold {
         fonts.font_data.insert("segoe-sb".into(), Arc::new(FontData::from_owned(bytes)));
@@ -119,7 +190,6 @@ pub fn install_fonts(ctx: &egui::Context) {
     sb_family.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("semibold".into()), sb_family);
 
-    let icons = load(&f("SegoeIcons.ttf")).or_else(|| load(&f("segmdl2.ttf")));
     let mut icon_family = Vec::new();
     if let Some(bytes) = icons {
         fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
@@ -129,7 +199,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("icons".into()), icon_family);
 
     // Emojis/símbolos coloridos como último recurso.
-    if let Some(bytes) = load(&f("seguisym.ttf")) {
+    if let Some(bytes) = symbols {
         fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Proportional).or_default().push("symbols".into());
     }

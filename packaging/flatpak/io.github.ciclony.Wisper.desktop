@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wisper
+GenericName=Ditado por voz
+Comment=Ditado por voz com IA: fale e o texto aparece onde está o cursor
+Exec=wisper
+Icon=io.github.ciclony.Wisper
+Terminal=false
+Categories=Utility;Accessibility;AudioVideo;
+Keywords=ditado;voz;transcrição;reunião;dictation;voice;speech;
+StartupNotify=false

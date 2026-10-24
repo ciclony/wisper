@@ -69,7 +69,26 @@ impl HotkeyTarget {
             Self::Meeting => &s.hotkey_meeting,
         }
     }
+
+    /// Teclas como aparecem para o usuário. No Linux valem as que o sistema confirmou.
+    fn caps(self, s: &Settings) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let id = match self {
+                Self::Dictate => "dictate",
+                Self::Command => "command",
+                Self::Meeting => "meeting",
+            };
+            if let Some(d) = hotkey::bound(id).filter(|d| !d.trim().is_empty()) {
+                return d.split('+').map(|k| k.trim().to_string()).collect();
+            }
+        }
+        self.keys(s).iter().map(|k| key_name(*k)).collect()
+    }
 }
+
+/// O nome do sistema nos textos da interface.
+const OS: &str = if cfg!(windows) { "Windows" } else { "sistema" };
 
 type TestSlot = Arc<Mutex<Option<Result<String, String>>>>;
 
@@ -77,7 +96,7 @@ pub struct WisperApp {
     shared: Shared,
     cmd_tx: Sender<EngineCmd>,
     tray_rx: Receiver<TrayMsg>,
-    _tray: Option<tray_icon::TrayIcon>,
+    _tray: Option<Box<dyn std::any::Any>>,
     logo: Option<egui::TextureHandle>,
     page: Page,
     quitting: bool,
@@ -138,7 +157,7 @@ impl WisperApp {
         shared: Shared,
         cmd_tx: Sender<EngineCmd>,
         tray_rx: Receiver<TrayMsg>,
-        tray: Option<tray_icon::TrayIcon>,
+        tray: Option<Box<dyn std::any::Any>>,
         start_hidden: bool,
     ) -> Self {
         theme::install(&cc.egui_ctx);
@@ -237,6 +256,27 @@ impl WisperApp {
                 }
             }
         }
+    }
+}
+
+/// Abre um arquivo, pasta ou endereço no app padrão do sistema.
+pub fn open_path(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let target = target.as_ref();
+        // Endereços abrem no navegador; arquivos e pastas, no Explorer.
+        let url = target.to_str().is_some_and(|t| t.starts_with("http"));
+        let mut cmd = if url { std::process::Command::new("rundll32") } else { std::process::Command::new("explorer") };
+        if url {
+            cmd.arg("url.dll,FileProtocolHandler").creation_flags(0x0800_0000);
+        }
+        cmd.arg(target).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // No Flatpak o xdg-open repassa ao portal OpenURI.
+        std::process::Command::new("xdg-open").arg(target).spawn().map(|_| ())
     }
 }
 
@@ -415,7 +455,7 @@ impl WisperApp {
                             ui.label(RichText::new(label).size(13.0).color(p.text));
                         });
                         ui.add_space(2.0);
-                        keycaps(ui, &s.hotkey_dictate.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                        keycaps(ui, &HotkeyTarget::Dictate.caps(&s));
                     });
                 });
         }
@@ -537,14 +577,14 @@ impl WisperApp {
                         ui.label(semibold(title, 20.0).color(p.text));
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Segure").color(p.text_muted));
-                            keycaps(ui, &s.hotkey_dictate.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                            keycaps(ui, &HotkeyTarget::Dictate.caps(&s));
                             ui.label(RichText::new("e fale. Solte para inserir.").color(p.text_muted));
                         });
                         ui.add_space(2.0);
                         muted(ui, "Toque rápido ou Espaço (segurando o atalho) = modo mãos-livres  •  Esc cancela");
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Modo comando:").color(p.text_muted).size(13.5));
-                            keycaps(ui, &s.hotkey_command.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                            keycaps(ui, &HotkeyTarget::Command.caps(&s));
                             ui.label(RichText::new("— selecione um texto e diga o que fazer com ele.").color(p.text_muted).size(13.5));
                         });
                     });
@@ -734,7 +774,7 @@ impl WisperApp {
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new("ou").color(p.text_muted));
-                    keycaps(ui, &self.settings().hotkey_meeting.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                    keycaps(ui, &HotkeyTarget::Meeting.caps(&self.settings()));
                     ui.label(RichText::new("de qualquer lugar").color(p.text_muted));
                 }
             });
@@ -754,12 +794,15 @@ impl WisperApp {
                     self.edit(&ctx, |x| x.meeting_cleanup = cleanup);
                 }
             }
-            let mut detect = s.meeting_detect;
-            setting_row(ui, "Avisar quando uma chamada começar", "Quando Teams, Zoom, Meet, Webex ou Slack começam a usar o microfone, o Wisper lembra do atalho para gravar.", |ui| {
-                toggle(ui, &mut detect);
-            });
-            if detect != s.meeting_detect {
-                self.edit(&ctx, |x| x.meeting_detect = detect);
+            #[cfg(windows)]
+            {
+                let mut detect = s.meeting_detect;
+                setting_row(ui, "Avisar quando uma chamada começar", "Quando Teams, Zoom, Meet, Webex ou Slack começam a usar o microfone, o Wisper lembra do atalho para gravar.", |ui| {
+                    toggle(ui, &mut detect);
+                });
+                if detect != s.meeting_detect {
+                    self.edit(&ctx, |x| x.meeting_detect = detect);
+                }
             }
             if s.asr_provider == AsrProvider::Local {
                 self.meeting_model_row(ui, &s);
@@ -800,7 +843,7 @@ impl WisperApp {
                             }
                             ui.label(RichText::new("●").size(12.0).color(speaker_color(&p, i, sp.me)));
                             ui.label(semibold(&sp.name, 13.5).color(p.text));
-                            if icon_button(ui, '\u{E70F}', "Corrigir o nome (o Wisper lembra desta voz nas próximas reuniões)").clicked() {
+                            if icon_button(ui, icon::EDIT, "Corrigir o nome (o Wisper lembra desta voz nas próximas reuniões)").clicked() {
                                 self.meeting_rename = Some((i, sp.name.clone()));
                             }
                         }
@@ -844,7 +887,7 @@ impl WisperApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
                         let _ = std::fs::create_dir_all(meeting::dir());
-                        let _ = std::process::Command::new("explorer").arg(meeting::dir()).spawn();
+                        let _ = open_path(meeting::dir());
                     }
                 });
             });
@@ -879,7 +922,7 @@ impl WisperApp {
                         self.shared.status.lock().notice = Some("Reunião copiada.".into());
                     }
                     if icon_button(ui, icon::LINK, "Abrir").clicked() {
-                        let _ = std::process::Command::new("explorer").arg(f).spawn();
+                        let _ = open_path(f);
                     }
                 });
             }
@@ -981,7 +1024,7 @@ impl WisperApp {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(semibold(format!("“{}”", sn.trigger), 14.5).color(p.accent));
-                    ui.label(icon_text('\u{E72A}', 12.0, p.text_muted));
+                    ui.label(icon_text(icon::FORWARD, 12.0, p.text_muted));
                     ui.add(egui::Label::new(RichText::new(&sn.expansion).color(p.text)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, icon::DELETE, "Excluir").clicked() {
@@ -1085,7 +1128,11 @@ impl WisperApp {
         page_header(
             ui,
             "Contas e IA",
-            "Escolha quais IAs transcrevem sua voz e formatam o texto. Suas chaves ficam cifradas neste computador (DPAPI do Windows).",
+            if cfg!(windows) {
+                "Escolha quais IAs transcrevem sua voz e formatam o texto. Suas chaves ficam cifradas neste computador (DPAPI do Windows)."
+            } else {
+                "Escolha quais IAs transcrevem sua voz e formatam o texto. Suas chaves ficam no chaveiro do sistema."
+            },
         );
 
         self.local_card(ui);
@@ -1316,7 +1363,7 @@ impl WisperApp {
             Frame::new().fill(p.accent_soft).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(icon_text('\u{E7F4}', 14.0, p.accent));
+                    ui.label(icon_text(icon::MONITOR, 14.0, p.accent));
                     ui.add(egui::Label::new(RichText::new(lm.hardware.summary()).size(13.0).color(p.text)).wrap());
                 });
             });
@@ -1381,7 +1428,7 @@ impl WisperApp {
                     lm.unload_all();
                 }
                 if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(lm.root()).spawn();
+                    let _ = open_path(lm.root());
                 }
                 muted(ui, &format!("{} em disco", format_size(lm.disk_usage_mb())));
             });
@@ -1438,7 +1485,7 @@ impl WisperApp {
                         ui.add(egui::ProgressBar::new(d.fraction()).desired_width(120.0).text(RichText::new(format!("{:.0}%", d.fraction() * 100.0)).size(12.0)));
                     }
                     d => {
-                        if ghost_button(ui, Some('\u{E896}'), &format!("Baixar ({})", format_size(m.size_mb))).clicked() {
+                        if ghost_button(ui, Some(icon::DOWNLOAD), &format!("Baixar ({})", format_size(m.size_mb))).clicked() {
                             let c = ctx.clone();
                             lm.install(lm.hardware.whisper_engine(s.whisper_force_cpu), m, move || c.request_repaint());
                         }
@@ -1508,7 +1555,7 @@ impl WisperApp {
                             }
                             ui.label(icon_text(icon::WARNING, 13.0, p.danger)).on_hover_text(err);
                         } else if !installed {
-                            if ghost_button(ui, Some('\u{E896}'), "Baixar e usar").clicked() {
+                            if ghost_button(ui, Some(icon::DOWNLOAD), "Baixar e usar").clicked() {
                                 self.download_local(&ctx, whisper, m);
                             }
                         } else {
@@ -1774,7 +1821,7 @@ impl WisperApp {
         card(ui, |ui| {
             section_title(ui, icon::SUN, "Aparência");
             let mut theme = s.theme;
-            setting_row(ui, "Tema", "Siga o Windows ou escolha manualmente.", |ui| {
+            setting_row(ui, "Tema", &format!("Siga o {OS} ou escolha manualmente."), |ui| {
                 segmented(
                     ui,
                     &mut theme,
@@ -1794,9 +1841,10 @@ impl WisperApp {
                 (HotkeyTarget::Command, "Modo comando", "Edite o texto selecionado por voz (\"deixe mais formal\", \"traduza para inglês\")."),
                 (HotkeyTarget::Meeting, "Gravar reunião", "Inicia ou para a gravação de uma reunião, sem abrir o Wisper."),
             ] {
-                let keys = target.keys(&s).clone();
                 setting_row(ui, title, desc, |ui| {
-                    if self.capturing == Some(target) {
+                    if cfg!(target_os = "linux") {
+                        keycaps(ui, &target.caps(&s));
+                    } else if self.capturing == Some(target) {
                         if ghost_button(ui, None, "Cancelar").clicked() {
                             hotkey::cancel_capture();
                             self.capturing = None;
@@ -1808,9 +1856,14 @@ impl WisperApp {
                             self.shared.status.lock().captured_hotkey = None;
                             hotkey::begin_capture();
                         }
-                        keycaps(ui, &keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>());
+                        keycaps(ui, &target.caps(&s));
                     }
                 });
+            }
+            #[cfg(target_os = "linux")]
+            match hotkey::error() {
+                Some(e) => muted(ui, &format!("Atalhos globais indisponíveis neste sistema ({e}). Eles precisam do portal GlobalShortcuts (KDE Plasma, GNOME 48 ou mais novo, Hyprland).")),
+                None => muted(ui, "No Linux, as teclas são definidas pelo sistema: altere em Configurações do sistema → Teclado → Atalhos (aplicativos)."),
             }
             let mut tap = s.tap_to_lock;
             setting_row(ui, "Toque rápido ativa mãos-livres", "Um toque no atalho começa a gravar; outro toque termina.", |ui| {
@@ -1841,10 +1894,10 @@ impl WisperApp {
                 }
                 {
                     let combo = egui::ComboBox::from_id_salt("mic")
-                        .selected_text(mic.clone().unwrap_or_else(|| "Padrão do Windows".into()))
+                        .selected_text(mic.clone().unwrap_or_else(|| format!("Padrão do {OS}")))
                         .width(260.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut mic, None, "Padrão do Windows");
+                            ui.selectable_value(&mut mic, None, format!("Padrão do {OS}"));
                             for d in &self.devices {
                                 ui.selectable_value(&mut mic, Some(d.clone()), d);
                             }
@@ -1957,7 +2010,7 @@ impl WisperApp {
             }
             setting_row(ui, "Pasta de dados", "Configurações, histórico e logs.", |ui| {
                 if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(crate::settings::data_dir()).spawn();
+                    let _ = open_path(crate::settings::data_dir());
                 }
             });
         });
@@ -1966,7 +2019,7 @@ impl WisperApp {
         card(ui, |ui| {
             section_title(ui, icon::SETTINGS, "Sistema");
             let mut auto = s.autostart;
-            setting_row(ui, "Iniciar com o Windows", "Abre minimizado na bandeja do sistema.", |ui| {
+            setting_row(ui, &format!("Iniciar com o {OS}"), "Abre minimizado na bandeja do sistema.", |ui| {
                 toggle(ui, &mut auto);
             });
             if auto != s.autostart {
@@ -1986,7 +2039,7 @@ impl WisperApp {
         let data = crate::settings::data_dir();
         let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
         let version = format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("WISPER_COMMIT"));
-        page_header(ui, "Sobre", "Ditado por voz com IA para Windows.");
+        page_header(ui, "Sobre", if cfg!(windows) { "Ditado por voz com IA para Windows." } else { "Ditado por voz com IA para Linux." });
         card(ui, |ui| {
             ui.label(semibold("Wisper", 22.0));
             setting_row(ui, "Versão", "", |ui| {
@@ -1995,12 +2048,12 @@ impl WisperApp {
             setting_row(ui, "Instalado em", &exe, |_| {});
             setting_row(ui, "Registro de eventos", "Útil para entender um erro.", |ui| {
                 if ghost_button(ui, Some(icon::LINK), "Abrir log").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(data.join("wisper.log")).spawn();
+                    let _ = open_path(data.join("wisper.log"));
                 }
             });
             setting_row(ui, "Pasta de dados", &data.display().to_string(), |ui| {
                 if ghost_button(ui, Some(icon::LINK), "Abrir pasta").clicked() {
-                    let _ = std::process::Command::new("explorer").arg(&data).spawn();
+                    let _ = open_path(&data);
                 }
             });
             setting_row(ui, "Informações para suporte", "Versão e provedores em uso, sem chaves nem textos.", |ui| {
@@ -2129,6 +2182,15 @@ mod screenshots {
     use super::*;
     use egui_kittest::kittest::Queryable;
     use parking_lot::RwLock;
+
+    /// Ícone do pacote Linux, desenhado pelo mesmo código do ícone da janela:
+    /// `cargo test flatpak_icon -- --ignored`.
+    #[test]
+    #[ignore = "gera o ícone do Flatpak"]
+    fn flatpak_icon() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/flatpak/io.github.ciclony.Wisper.png");
+        image::RgbaImage::from_raw(256, 256, crate::gfx::app_icon(256)).unwrap().save(path).unwrap();
+    }
 
     /// O app numa janela fora da tela (sem abrir janela nem mexer em teclado e mouse).
     fn harness(settings: Settings, page: Page, height: f32) -> egui_kittest::Harness<'static, WisperApp> {

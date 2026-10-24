@@ -24,10 +24,22 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 sherpa-onnx = "2.0.0"
-tray-icon = "0.26.1"
 tungstenite = { version = "0.30.0", features = ["native-tls"] }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_System_ProcessStatus", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_System_Console", "Win32_UI_Input", "Win32_System_JobObjects", "Win32_Security", "Win32_Networking_WinSock", "Win32_UI_Shell"] }
 zip = { version = "9.0.4", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.26.1"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_System_ProcessStatus", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_System_Console", "Win32_UI_Input", "Win32_System_JobObjects", "Win32_Security", "Win32_Networking_WinSock", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+ashpd = { version = "0.13", features = ["global_shortcuts", "remote_desktop", "background", "notification"] }
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+futures-util = "0.3"
+ksni = "0.3"
+libc = "0.2"
+oo7 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 
 [profile.release]
 opt-level = 3

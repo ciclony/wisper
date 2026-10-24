@@ -59,6 +59,12 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[cfg(target_os = "linux")]
+fn random_bytes<const N: usize>() -> [u8; N] {
+    crate::linux::random(N).try_into().unwrap()
+}
+
+#[cfg(windows)]
 fn random_bytes<const N: usize>() -> [u8; N] {
     use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
     let mut buf = [0u8; N];
@@ -116,13 +122,7 @@ fn decode_jwt(token: &str) -> anyhow::Result<Value> {
 }
 
 fn open_browser(url: &str) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .context("não foi possível abrir o navegador")?;
-    Ok(())
+    crate::ui::app::open_path(url).context("não foi possível abrir o navegador")
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {

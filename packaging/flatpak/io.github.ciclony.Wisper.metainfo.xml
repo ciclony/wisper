@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.ciclony.Wisper</id>
+  <name>Wisper</name>
+  <summary>Ditado por voz com IA</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <description>
+    <p>Segure o atalho, fale e solte: o texto aparece formatado onde está o cursor, em qualquer app.
+    Transcreve e resume reuniões identificando quem fala. Funciona com IA local (whisper.cpp e
+    llama.cpp na placa de vídeo) ou com provedores na nuvem.</p>
+  </description>
+  <launchable type="desktop-id">io.github.ciclony.Wisper.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-10-24"/>
+  </releases>
+</component>

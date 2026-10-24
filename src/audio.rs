@@ -161,7 +161,9 @@ pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
     host.input_devices()
         .map(|devs| {
-            devs.filter_map(|d| d.description().ok().map(|desc| desc.name().to_string()))
+            // No Linux, os "monitores" (som que sai do PC) também aparecem como entrada.
+            devs.filter(|d| !d.id().is_ok_and(|i| i.id().ends_with(".monitor")))
+                .filter_map(|d| d.description().ok().map(|desc| desc.name().to_string()))
                 .collect()
         })
         .unwrap_or_default()
@@ -266,13 +268,25 @@ fn audio_thread(rx: Receiver<Cmd>, level: Level, buffer: Arc<Mutex<Buffer>>) {
 }
 
 /// Captura contínua para reuniões: o microfone ou, com `loopback`, o som que sai do PC
-/// (o WASAPI grava um dispositivo de saída quando aberto como entrada).
+/// (o WASAPI grava um dispositivo de saída quando aberto como entrada; no Linux, o
+/// PulseAudio/PipeWire oferece o "monitor" de cada saída como entrada).
 /// O stream não é `Send`: mantenha-o vivo na thread que o criou.
 pub fn open_capture(loopback: bool, device: Option<&str>) -> anyhow::Result<(cpal::Stream, Drain)> {
     let buffer = Arc::new(Mutex::new(Buffer { samples: Vec::new(), rate: TARGET_RATE }));
     let stream = if loopback {
         let dev = cpal::default_host().default_output_device().context("nenhuma saída de som encontrada")?;
+        #[cfg(windows)]
         let supported = dev.default_output_config().context("saída de som sem configuração")?;
+        #[cfg(target_os = "linux")]
+        let (dev, supported) = {
+            let monitor = format!("{}.monitor", dev.id().context("saída de som sem nome")?.id());
+            let dev = cpal::default_host()
+                .input_devices()?
+                .find(|d| d.id().is_ok_and(|i| i.id() == monitor))
+                .context("o servidor de som não oferece a captura do som do computador")?;
+            let supported = dev.default_input_config().context("captura do som do computador sem configuração")?;
+            (dev, supported)
+        };
         build_any(&dev, supported, buffer.clone(), Level::default())?
     } else {
         open_stream(device, buffer.clone(), Level::default())?
