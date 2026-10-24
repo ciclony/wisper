@@ -43,7 +43,7 @@ async fn open_keyboard() -> anyhow::Result<Keyboard> {
         .select_devices(
             &session,
             SelectDevicesOptions::default()
-                .set_devices(DeviceType::Keyboard)
+                .set_devices(ashpd::enumflags2::BitFlags::from(DeviceType::Keyboard))
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(token.as_deref()),
         )

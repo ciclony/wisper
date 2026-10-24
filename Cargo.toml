@@ -33,7 +33,7 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_Window
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
-ashpd = { version = "0.13", features = ["global_shortcuts", "remote_desktop", "background", "notification"] }
+ashpd = { version = "0.13", features = ["global_shortcuts", "remote_desktop", "screencast", "background", "notification"] }
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 futures-util = "0.3"
 ksni = "0.3"

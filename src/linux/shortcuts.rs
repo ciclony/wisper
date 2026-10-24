@@ -78,9 +78,9 @@ async fn run(tx: Sender<HotkeyEvent>, shortcuts: [(&str, &str, String); 3]) -> a
         shortcuts.iter().map(|(id, desc, t)| NewShortcut::new(*id, *desc).preferred_trigger(t.as_str())).collect();
     let bound = portal.bind_shortcuts(&session, &new, None, BindShortcutsOptions::default()).await?.response()?;
     store(bound.shortcuts());
-    let mut down = portal.receive_activated().await?;
-    let mut up = portal.receive_deactivated().await?;
-    let mut changed = portal.receive_shortcuts_changed().await?;
+    let mut down = Box::pin(portal.receive_activated().await?);
+    let mut up = Box::pin(portal.receive_deactivated().await?);
+    let mut changed = Box::pin(portal.receive_shortcuts_changed().await?);
     loop {
         let ev = tokio::select! {
             Some(a) = down.next() => match a.shortcut_id() {

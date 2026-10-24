@@ -24,12 +24,23 @@ finish-args:
   # Chaveiro do sistema, quando não há o portal de segredos.
   - --talk-name=org.freedesktop.secrets
 modules:
+  # Cabeçalhos do SPIR-V, exigidos pelo backend Vulkan da ggml (só na compilação).
+  - name: spirv-headers
+    buildsystem: cmake-ninja
+    cleanup:
+      - '*'
+    sources:
+      - type: git
+        url: https://github.com/KhronosGroup/SPIRV-Headers.git
+        tag: vulkan-sdk-1.4.321.0
+        commit: 2a611a970fdbc41ac2e3e328802aed9985352dca
+
   # Servidores da IA local, com Vulkan (NVIDIA, AMD e Intel) e o processador como reserva.
   # As versões acompanham WHISPER_RELEASE e LLAMA_RELEASE em src/local.rs.
   - name: whisper-server
     buildsystem: simple
     build-commands:
-      - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
+      - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/app -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
         -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DWHISPER_SDL2=OFF
         -DWHISPER_BUILD_TESTS=OFF
       - cmake --build build --target whisper-server -j $FLATPAK_BUILDER_N_JOBS
@@ -44,7 +55,7 @@ modules:
   - name: llama-server
     buildsystem: simple
     build-commands:
-      - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
+      - cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/app -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
         -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF
         -DLLAMA_BUILD_TESTS=OFF
       - cmake --build build --target llama-server -j $FLATPAK_BUILDER_N_JOBS

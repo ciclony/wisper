@@ -1,4 +1,4 @@
-# Wisper — ditado por voz com IA para Windows (Rust)
+# Wisper — ditado por voz com IA para Windows e Linux (Rust)
 
 Segure **Ctrl + Win**, fale e solte. O Wisper grava, transcreve, limpa o texto com IA
 (remove "é…", "tipo", aplica autocorreções, pontua, adapta o tom ao app) e insere o
@@ -31,6 +31,10 @@ Feito 100% em **Rust**, sem Electron:
 - **Dicionário pessoal** (nomes e jargões) e **atalhos de texto** (frase-gatilho → texto completo).
 - **Aprende com as suas correções**: depois de um ditado, relê o campo por até 1 minuto (UI Automation, sem simular teclas). Se você trocar uma palavra por outra parecida ("cubernetes" → "Kubernetes", "livia" → "Lívia"), ela entra sozinha no Dicionário e a barra flutuante avisa ("Adicionado ao dicionário: Kubernetes"). Se você remover a palavra, ela não é aprendida de novo. Reescritas, pontuação e texto novo são ignorados; o texto lido não é salvo nem enviado (desligável em **Configurações → Privacidade**).
 - **Reuniões**: grava o seu microfone e o som do computador separados, sem bot na chamada, então funciona com Teams, Zoom, Meet ou qualquer app. O som das caixas é tirado do microfone por cancelamento de eco (AEC3 do WebRTC, em Rust). Um detector de voz (earshot) corta o áudio em trechos de 12–30 s nas pausas e ignora silêncio e ruído. Cada trecho é transcrito com o mesmo provedor do ditado e com o texto anterior como contexto; frases que o Whisper inventa em ruído ("Legendas pela comunidade Amara.org") são descartadas. **Quem fala** é identificado pela voz: impressão de voz CAM++ via sherpa-onnx, no processador, com modelo de 27 MB baixado na primeira reunião. Os nomes vêm das vozes conhecidas ou do contexto ("aqui é a Ana"); um nome corrigido na tela fica guardado para as próximas reuniões. Ao parar, a IA pode revisar o texto (opcional) e gera título, resumo, decisões, próximos passos com responsável e prazo e perguntas em aberto. Com o Whisper local dá para usar um modelo maior só nas reuniões. Cada reunião vira um Markdown em `%APPDATA%\Wisper\meetings`, salvo a cada trecho.
+  - **Ctrl+Win+M** (configurável) inicia e para a gravação de qualquer lugar.
+  - Quando Teams, Zoom, Meet (no navegador), Webex ou Slack começam a usar o microfone, um aviso lembra do atalho. A detecção lê o registro de privacidade do Windows (o mesmo do ícone do microfone na bandeja); nada é gravado sem você pedir.
+  - Quando o corte de um trecho cai no meio da fala (30 s sem pausa), o trecho seguinte repete o último 1 s e as palavras repetidas saem do texto, para nenhuma palavra ficar cortada.
+  - Busca no texto de todas as reuniões salvas.
 - **Inserção** por colagem, preservando a área de transferência original (todos os formatos) e fora do histórico Win+V, ou por digitação Unicode.
 - **Histórico local** (SQLite) com busca, transcrição original e estatísticas: palavras, ppm e tempo economizado. Também dá para **reprocessar a última gravação**.
 - **Barra flutuante** que nunca rouba o foco. Mostra a onda da voz, o modo mãos-livres (cadeado), o modo comando, o processamento e o resultado.
@@ -153,6 +157,31 @@ Sem assinatura digital, o Windows SmartScreen avisa "app não reconhecido" na pr
 
 A cada push no `main`, o GitHub Actions (`.github/workflows/ci.yml`) roda os testes e gera o instalador, que fica disponível por 30 dias na aba **Actions** (artefato `Wisper-Setup`). A versão e o commit aparecem na página **Sobre** do app.
 
+## Linux (Flatpak)
+
+O mesmo app roda no Linux, empacotado como Flatpak (`packaging/flatpak/io.github.ciclony.Wisper.yml`). A cada push o GitHub Actions (`.github/workflows/linux.yml`) roda os testes no Ubuntu, renderiza as telas e gera o pacote (artefato `Wisper-Linux` na aba **Actions**). Para instalar:
+
+```sh
+flatpak install --user Wisper.flatpak
+flatpak run io.github.ciclony.Wisper
+```
+
+O que muda em relação ao Windows (`src/linux/` tem a versão Linux de cada módulo ligado ao sistema):
+
+| Recurso | No Linux |
+|---|---|
+| Atalhos globais | Portal **GlobalShortcuts** (KDE Plasma, GNOME 48+, Hyprland). O Wisper sugere Ctrl+Super+Espaço (ditar), Ctrl+Alt+Super+Espaço (comando) e Ctrl+Super+M (reunião); o sistema confirma na primeira vez e é lá que se alteram. Segurar para falar e o toque rápido funcionam; Espaço para travar e Esc para cancelar não (o portal não captura teclas avulsas). |
+| Inserir o texto | Portal **RemoteDesktop**: na primeira vez o sistema pede permissão para controlar o teclado e a autorização fica salva. Colar (área de transferência + Ctrl+V, depois o conteúdo anterior volta) ou digitar caractere a caractere. Sem o portal, o texto fica na área de transferência. |
+| Texto selecionado (modo comando) | Seleção primária do X11/Wayland. |
+| Contexto da tela e aprender correções | Indisponíveis: o Wayland não expõe o app em foco nem o texto do campo a apps em sandbox. |
+| Barra flutuante | Não existe: o estado aparece no ícone da bandeja (bolinha vermelha gravando, amarela processando) e os avisos viram notificações do sistema. No Wayland uma janela flutuante não fica no topo e poderia roubar o foco. |
+| Bandeja | StatusNotifierItem (KDE; GNOME com a extensão AppIndicator, padrão no Ubuntu). Abrir o Wisper de novo pelo menu de apps traz a janela. |
+| Chaves de API | Chaveiro do sistema (portal de segredos ou Secret Service). Sem chaveiro, ficam no arquivo de configuração com permissão só do usuário. |
+| Som do computador (reuniões) | Monitor da saída padrão no PulseAudio/PipeWire. A detecção automática de chamadas é só do Windows. |
+| IA local | `whisper-server` e `llama-server` vêm no pacote, compilados com Vulkan (NVIDIA, AMD, Intel; caem para o processador sem GPU). A placa é detectada pelo próprio llama.cpp. Os modelos são baixados como no Windows, para `~/.var/app/io.github.ciclony.Wisper/data/Wisper/local`. |
+| Iniciar com o sistema | Portal Background. |
+| Ícones | Phosphor (MIT), embutidos; a fonte de texto é a do sistema. |
+
 ## Como compilar e usar
 
 Requisitos: Rust estável (MSVC) e Windows 10/11.
@@ -255,6 +284,7 @@ Verificado de ponta a ponta no app real:
 - **Gemma E2B e autocorreções**: mesmo pensando, o modelo pequeno às vezes não aplica a autocorreção ("amanhã, quer dizer, sexta"). O Gemma 12B acerta e, com a formatação durante a fala, ficou rápido.
 - **Esc durante o processamento**: hoje não interrompe; só cancela a gravação.
 - **Interface**: só em português; sons de início e fim ainda não existem.
+- **Linux**: compilado e testado só no CI (testes unitários, telas renderizadas fora da tela e o pacote Flatpak montado e conferido); não rodou num desktop Linux de verdade. Os portais de atalho e de inserção dependem do ambiente (GNOME antes do 48 não tem atalhos globais por portal). O pacote usa rede durante a compilação, então serve para distribuição própria, não para o Flathub.
 - **Distribuição**: falta assinatura digital (certificado de assinatura de código) e atualização automática (endereço público para as versões).
 - **Login com ChatGPT**: testado até a troca do código; o login final com uma conta real depende do usuário. A OpenAI descreve esse acesso como *preview* para apps open-source/locais.
 - **Microfone**: se o serviço de áudio do Windows travar (visto com headsets sem fio), o app não congela e explica o problema, mas o ditado só volta depois de reconectar o dispositivo ou reiniciar o serviço "Áudio do Windows".
